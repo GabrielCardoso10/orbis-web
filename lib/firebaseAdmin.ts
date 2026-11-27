@@ -1,4 +1,6 @@
-import * as admin from "firebase-admin";
+import { cert, getApp, getApps, initializeApp } from "firebase-admin/app";
+import { getAuth } from "firebase-admin/auth";
+import { getFirestore } from "firebase-admin/firestore";
 
 function cleanEnv(val?: string) {
   if (!val) return undefined;
@@ -6,8 +8,8 @@ function cleanEnv(val?: string) {
 }
 
 function getOrInitApp() {
-  if (admin.apps.length > 0) {
-    return admin.app();
+  if (getApps().length > 0) {
+    return getApp();
   }
 
   const projectId =
@@ -25,12 +27,12 @@ function getOrInitApp() {
 
   if (!clientEmail || !privateKey) {
     throw new Error(
-      `Variáveis do Firebase Admin ausentes na Vercel (clientEmail=${!!clientEmail}, privateKey=${!!privateKey}).`
+      `Credenciais Firebase Admin ausentes (clientEmail=${!!clientEmail}, privateKey=${!!privateKey}).`
     );
   }
 
-  return admin.initializeApp({
-    credential: admin.credential.cert({
+  return initializeApp({
+    credential: cert({
       projectId,
       clientEmail,
       privateKey,
@@ -39,9 +41,9 @@ function getOrInitApp() {
 }
 
 export function getAdminAuth() {
-  return getOrInitApp().auth();
+  return getAuth(getOrInitApp());
 }
 
 export function getAdminDb() {
-  return getOrInitApp().firestore();
+  return getFirestore(getOrInitApp());
 }

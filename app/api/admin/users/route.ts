@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
+import type { QueryDocumentSnapshot } from "firebase-admin/firestore";
 import { getAdminAuth, getAdminDb } from "@/lib/firebaseAdmin";
+
+export const dynamic = "force-dynamic";
 
 async function verifyAdmin(req: NextRequest) {
   const authHeader = req.headers.get("authorization");
@@ -24,7 +27,7 @@ export async function GET(req: NextRequest) {
     }
 
     const snapshot = await getAdminDb().collection("users").get();
-    const users = snapshot.docs.map((doc) => ({
+    const users = snapshot.docs.map((doc: QueryDocumentSnapshot) => ({
       uid: doc.id,
       ...doc.data(),
     }));
@@ -56,7 +59,6 @@ export async function POST(req: NextRequest) {
       role = "client",
     } = body;
 
-    // Caso o front envie `uid` via POST para atualizar um usuário existente
     if (uid) {
       const authUpdates: Record<string, string> = {};
       if (name) authUpdates.displayName = name.trim();
@@ -76,7 +78,6 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: true, uid, ...dbUpdates });
     }
 
-    // Criação de novo cliente
     if (!name || !email || !password || !rootFolderId) {
       return NextResponse.json(
         { error: "Preencha nome, e-mail, senha e pasta do Google Drive." },

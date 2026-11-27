@@ -6,12 +6,13 @@ export const dynamic = "force-dynamic";
 
 function formatPrivateKey(key?: string) {
   if (!key) return undefined;
-  return key.replace(/^["']|["']$/g, "").replace(/\\n/g, "\n");
+  return key.trim().replace(/^["']|["']$/g, "").replace(/\\n/g, "\n");
 }
 
 function getDriveClient() {
   const email =
-    process.env.GOOGLE_CLIENT_EMAIL || process.env.FIREBASE_ADMIN_CLIENT_EMAIL;
+    process.env.GOOGLE_CLIENT_EMAIL?.trim() ||
+    process.env.FIREBASE_ADMIN_CLIENT_EMAIL?.trim();
   const key = formatPrivateKey(
     process.env.GOOGLE_PRIVATE_KEY || process.env.FIREBASE_ADMIN_PRIVATE_KEY
   );
@@ -68,7 +69,6 @@ function parseReadingsFromText(raw: string) {
     const cols = line.split(sep).map((c) => c.trim());
     if (cols.length < 2) continue;
 
-    // Suporta formato com Data e Hora em 2 colunas separadas ou Timestamp único na 1ª coluna
     const isTwoDateCols =
       /^\d{2}\/\d{2}\/\d{4}$|^\d{4}-\d{2}-\d{2}$/.test(cols[0]) &&
       /^\d{2}:\d{2}/.test(cols[1]);
@@ -128,32 +128,52 @@ export async function GET(req: NextRequest) {
         ""
       ).trim();
 
-      if (!rootFolderId) {
-        return NextResponse.json({
-          driveName: userData.driveLabel || userData.name || "Orbis",
-          stations: [],
-        });
+      // Busca o nome da pasta de forma segura (não quebra se rootFolderId for raiz 0A...)
+      let driveName = userData.driveLabel || userData.name || "Orbis";
+      if (rootFolderId && !rootFolderId.startsWith("0A")) {
+        try {
+          const rootMeta = await drive.files.get({
+            fileId: rootFolderId,
+            fields: "id, name",
+            supportsAllDrives: true,
+          });
+          if (!userData.driveLabel && rootMeta.data.name) {
+            driveName = rootMeta.data.name;
+          }
+        } catch {
+          // Ignora falha de metadado da pasta raiz e prossegue listando as subpastas
+        }
       }
 
-      const rootMeta = await drive.files.get({
-        fileId: rootFolderId,
-        fields: "id, name",
-        supportsAllDrives: true,
-      });
+      // Se rootFolderId for raiz do Drive (começa com 0A) ou vazio, lista todas as pastas compartilhadas com a Service Account
+      const query =
+        !rootFolderId || rootFolderId.startsWith("0A")
+          ? `mimeType = 'application/vnd.google-apps.folder' and trashed = false`
+          : `'${rootFolderId}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`;
 
       const foldersRes = await drive.files.list({
-        q: `'${rootFolderId}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
-        fields: "files(id, name)",
+        q: query,
+        fields: "files(id, name, parents)",
         orderBy: "name",
         pageSize: 100,
         supportsAllDrives: true,
         includeItemsFromAllDrives: true,
       });
 
+      const allFolders = foldersRes.data.files || [];
+
+      // Quando busca na raiz compartilhada, filtra apenas pastas de topo (cujo pai não está na própria lista)
+      const folderIds = new Set(allFolders.map((f) => f.id));
+      const stations =
+        !rootFolderId || rootFolderId.startsWith("0A")
+          ? allFolders.filter(
+              (f) => !f.parents || !f.parents.some((p) => folderIds.has(p))
+            )
+          : allFolders;
+
       return NextResponse.json({
-        driveName:
-          userData.driveLabel || rootMeta.data.name || userData.name || "Orbis",
-        stations: foldersRes.data.files || [],
+        driveName,
+        stations: stations.map(({ id, name }) => ({ id, name })),
       });
     }
 
