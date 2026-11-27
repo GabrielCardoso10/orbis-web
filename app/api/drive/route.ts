@@ -3,11 +3,9 @@ import { google } from "googleapis";
 import { getAdminAuth, getAdminDb } from "@/lib/firebaseAdmin";
 
 function getDriveClient() {
-  const auth = new google.auth.GoogleAuth({
-    credentials: {
-      client_email: process.env.GOOGLE_CLIENT_EMAIL,
-      private_key: process.env.GOOGLE_PRIVATE_KEY?.replace(/\\n/g, "\n"),
-    },
+  const auth = new google.auth.JWT({
+    email: process.env.GOOGLE_CLIENT_EMAIL,
+    key: process.env.GOOGLE_PRIVATE_KEY?.replace(/\\n/g, "\n"),
     scopes: ["https://www.googleapis.com/auth/drive.readonly"],
   });
 
@@ -26,14 +24,17 @@ export async function GET(req: NextRequest) {
     const userDoc = await getAdminDb().collection("users").doc(decoded.uid).get();
 
     if (!userDoc.exists) {
-      return NextResponse.json({ error: "Perfil de usuário não encontrado." }, { status: 404 });
+      console.error(`[DRIVE 404] Documento users/${decoded.uid} não existe no Firestore.`);
+      return NextResponse.json(
+        { error: `Documento users/${decoded.uid} não encontrado no Firestore.` },
+        { status: 404 }
+      );
     }
 
     const userData = userDoc.data() || {};
     const { searchParams } = new URL(req.url);
     const action = searchParams.get("action") || "stations";
 
-    // Permite que o admin inspecione qualquer pasta passando ?folderId=..., ou usa a do próprio usuário
     const overrideFolderId =
       userData.role?.trim().toLowerCase() === "admin" ? searchParams.get("folderId") : null;
     const rootFolderId = (overrideFolderId || userData.rootFolderId || "").trim();
@@ -47,44 +48,40 @@ export async function GET(req: NextRequest) {
 
     const drive = getDriveClient();
 
-    // Ação 1: Lista as subpastas (estações) dentro da pasta raiz do cliente
     if (action === "stations") {
-      const rootMeta = await drive.files.get({
-        fileId: rootFolderId,
-        fields: "id, name",
-      });
+      try {
+        const rootMeta = await drive.files.get({
+          fileId: rootFolderId,
+          fields: "id, name",
+          supportsAllDrives: true,
+        });
 
-      const foldersRes = await drive.files.list({
-        q: `'${rootFolderId}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
-        fields: "files(id, name)",
-        orderBy: "name",
-        pageSize: 100,
-      });
+        const foldersRes = await drive.files.list({
+          q: `'${rootFolderId}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
+          fields: "files(id, name)",
+          orderBy: "name",
+          pageSize: 100,
+          supportsAllDrives: true,
+          includeItemsFromAllDrives: true,
+        });
 
-      return NextResponse.json({
-        driveName: rootMeta.data.name || userData.name || "Orbis",
-        stations: foldersRes.data.files || [],
-      });
-    }
-
-    // Ação 2: Lista os arquivos CSV/TXT dentro de uma estação específica
-    if (action === "files") {
-      const stationId = searchParams.get("stationId");
-      if (!stationId) {
-        return NextResponse.json({ error: "stationId é obrigatório." }, { status: 400 });
-      }
-
-      const filesRes = await drive.files.list({
-        q: `'${stationId}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed = false`,
+        return NextResponse.json({
+          driveName: rootMeta.data.name || userData.name || "Orbis",
+          stations: foldersRes.data.files || [],
+        });
+      } catch (driveErr: any) {
+        console.error(
+          `[DRIVE API ERROR] rootFolderId="${rootFolderId}" \vert{} status=${driveErr?.code} | msg=${driveErr?.message}` ); return NextResponse.json( { stations: [], driveName: userData.name || "Orbis", error: `Pasta "${rootFolderId}" não acessível no Drive (${driveErr?.message}).`, }, { status: 200 } ); } }  if (action === "files") { const stationId = searchParams.get("stationId"); if (!stationId) { return NextResponse.json({ error: "stationId é obrigatório." }, { status: 400 }); }  const filesRes = await drive.files.list({ q: `'${stationId}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed = false`,
         fields: "files(id, name, modifiedTime, size)",
         orderBy: "modifiedTime desc",
         pageSize: 50,
+        supportsAllDrives: true,
+        includeItemsFromAllDrives: true,
       });
 
       return NextResponse.json({ files: filesRes.data.files || [] });
     }
 
-    // Ação 3: Lê o conteúdo bruto de um arquivo de dados
     if (action === "read") {
       const fileId = searchParams.get("fileId");
       if (!fileId) {
@@ -92,7 +89,7 @@ export async function GET(req: NextRequest) {
       }
 
       const fileRes = await drive.files.get(
-        { fileId, alt: "media" },
+        { fileId, alt: "media", supportsAllDrives: true },
         { responseType: "text" }
       );
 
@@ -101,10 +98,10 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json({ error: "Ação inválida." }, { status: 400 });
   } catch (error: any) {
-    console.error("Erro em /api/drive:", error);
+    console.error("[DRIVE FATAL ERROR]:", error?.message || error);
     return NextResponse.json(
       { error: error?.message || "Erro interno ao acessar o Google Drive." },
-      { status: error?.code === 404 ? 404 : error?.code === 403 ? 403 : 500 }
+      { status: 500 }
     );
   }
 }
