@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import Image from 'next/image';
 import { onAuthStateChanged, signInWithEmailAndPassword, signOut, User } from 'firebase/auth';
 import { doc, getDoc } from 'firebase/firestore';
 import { auth, db } from '@/lib/firebase';
@@ -36,6 +37,12 @@ import {
   Check,
   X,
   Dices,
+  Eye,
+  EyeOff,
+  TrendingUp,
+  TrendingDown,
+  Minus,
+  MapPin,
   type LucideIcon,
 } from 'lucide-react';
 
@@ -60,6 +67,7 @@ interface StationReading {
 
 type SensorKey = keyof Omit<StationReading, 'timestamp'>;
 type ParsedReading = StationReading & { date: Date };
+type RangeKey = '24h' | '7d';
 
 interface SensorMeta {
   label: string;
@@ -116,6 +124,7 @@ const AIR_KEYS = SENSOR_KEYS.filter((k) => SENSORS[k].group === 'air');
 const SOIL_KEYS = SENSOR_KEYS.filter((k) => SENSORS[k].group === 'soil');
 
 const REFRESH_INTERVAL_MS = 5 * 60 * 1000;
+const STALE_AFTER_MIN = 90;
 
 const MONTH_NAMES: Record<string, string> = {
   january: '01', jan: '01', janeiro: '01',
@@ -132,10 +141,19 @@ const MONTH_NAMES: Record<string, string> = {
   december: '12', dec: '12', dezembro: '12', dez: '12',
 };
 
-/* Classes reutilizáveis */
-const FOCUS = 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4FC3F7]';
-const INPUT = `p-3 rounded-xl bg-[#121212] border border-gray-700 text-white placeholder:text-gray-500 ${FOCUS}`;
-const BTN_PRIMARY = `rounded-xl bg-[#01B4E4] hover:bg-[#0299c2] disabled:opacity-60 disabled:cursor-not-allowed font-semibold text-white transition ${FOCUS}`;
+/* -------------------------------------------------------------------------- */
+/*  Identidade visual Orbis (roxo/violeta sobre preto)                         */
+/*  fundo #07050D · superfície #110D1B · borda #272038                         */
+/*  primária #7C3AED · realce #A78BFA · profunda #5B21B6                       */
+/* -------------------------------------------------------------------------- */
+
+const FOCUS = 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#A78BFA] focus-visible:ring-offset-2 focus-visible:ring-offset-[#07050D]';
+const SURFACE = 'bg-[#110D1B] border border-[#272038] rounded-2xl';
+const FIELD = 'bg-[#07050D] border border-[#2E2646] text-white placeholder:text-gray-500 hover:border-[#4A3B78] transition';
+const INPUT = `p-3 rounded-xl ${FIELD} ${FOCUS}`;
+const BTN_PRIMARY = `rounded-xl bg-gradient-to-br from-[#8B5CF6] to-[#6D28D9] hover:from-[#9B73F8] hover:to-[#7C3AED] disabled:opacity-60 disabled:cursor-not-allowed font-semibold text-white shadow-lg shadow-[#7C3AED]/20 transition ${FOCUS}`;
+const BTN_GHOST = `inline-flex items-center gap-2 rounded-xl bg-[#07050D] hover:bg-[#1A1429] border border-[#2E2646] hover:border-[#4A3B78] text-gray-200 disabled:opacity-50 transition ${FOCUS}`;
+const LABEL = 'block text-xs font-medium text-gray-400 mb-1.5';
 
 /* -------------------------------------------------------------------------- */
 /*  Utilitários                                                               */
@@ -171,7 +189,6 @@ function parseTimestamp(ts: string): Date | null {
   if (!ts) return null;
   const clean = ts.trim();
 
-  // Caso 1: dd/mm/aaaa hh:mm[:ss] ou dd/Month/aaaa hh:mm[:ss]
   const dmy = clean.match(/^(\d{1,2})\/([A-Za-zÀ-ÿ0-9]+)\/(\d{4})(?:[ T](\d{1,2}:\d{2}(?::\d{2})?))?/);
   if (dmy) {
     const day = dmy[1].padStart(2, '0');
@@ -183,7 +200,6 @@ function parseTimestamp(ts: string): Date | null {
     return Number.isNaN(d.getTime()) ? null : d;
   }
 
-  // Caso 2: hh:mm[:ss] dd/Month/aaaa
   const hmdmy = clean.match(/^(\d{1,2}:\d{2}(?::\d{2})?)\s+(\d{1,2})\/([A-Za-zÀ-ÿ0-9]+)\/(\d{4})/);
   if (hmdmy) {
     const day = hmdmy[2].padStart(2, '0');
@@ -196,7 +212,6 @@ function parseTimestamp(ts: string): Date | null {
     return Number.isNaN(d.getTime()) ? null : d;
   }
 
-  // Caso 3: ISO
   const d = new Date(clean.replace(' ', 'T'));
   return Number.isNaN(d.getTime()) ? null : d;
 }
@@ -218,6 +233,15 @@ function formatValue(value: number | null | undefined, meta: SensorMeta, withUni
   return `${num}${attached ? '' : ' '}${meta.unit}`;
 }
 
+function timeAgo(date: Date) {
+  const min = Math.max(0, Math.round((Date.now() - date.getTime()) / 60000));
+  if (min < 1) return 'agora mesmo';
+  if (min < 60) return `há ${min} min`;
+  const h = Math.floor(min / 60);
+  if (h < 24) return `há ${h} h`;
+  return `há ${Math.floor(h / 24)} d`;
+}
+
 /** Aceita o ID puro ou a URL completa da pasta do Google Drive. */
 function extractFolderId(input: string) {
   const value = input.trim();
@@ -229,6 +253,35 @@ function generatePassword(length = 12) {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
   const bytes = crypto.getRandomValues(new Uint8Array(length));
   return Array.from(bytes, (b) => chars[b % chars.length]).join('');
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Marca                                                                     */
+/* -------------------------------------------------------------------------- */
+
+function OrbisLogo({ className = 'h-10', priority = false }: { className?: string; priority?: boolean }) {
+  return (
+    <Image
+      src="/orbis-logo.png"
+      alt="Orbis"
+      width={1085}
+      height={297}
+      priority={priority}
+      className={`w-auto select-none ${className}`}
+    />
+  );
+}
+
+function OrbisMark({ className = 'h-9 w-9' }: { className?: string }) {
+  return (
+    <Image
+      src="/orbis-icon-tile.png"
+      alt="Orbis"
+      width={424}
+      height={401}
+      className={`object-contain select-none ${className}`}
+    />
+  );
 }
 
 /* -------------------------------------------------------------------------- */
@@ -346,6 +399,7 @@ function useStationData(user: User | null) {
 function LoginScreen() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
@@ -356,41 +410,46 @@ function LoginScreen() {
     try {
       await signInWithEmailAndPassword(auth, email.trim(), password);
     } catch {
-      setError('E-mail ou senha inválidos. Verifique suas credenciais.');
+      setError('E-mail ou senha inválidos. Confira os dados e tente novamente.');
     } finally {
       setSubmitting(false);
     }
   }
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-[#121212] p-4">
+    <div className="relative min-h-screen flex items-center justify-center bg-[#07050D] p-4 overflow-hidden">
+      <div
+        aria-hidden
+        className="pointer-events-none absolute -top-40 left-1/2 -translate-x-1/2 h-[480px] w-[720px] rounded-full bg-[#7C3AED]/20 blur-[120px]"
+      />
       <form
         onSubmit={handleSubmit}
-        className="w-full max-w-md bg-[#1E1E1E] border border-gray-800 rounded-2xl p-8 shadow-2xl space-y-6"
+        className="relative w-full max-w-md bg-[#110D1B]/90 backdrop-blur border border-[#272038] rounded-3xl p-8 shadow-2xl shadow-black/60 space-y-7"
       >
-        <div className="flex flex-col items-center text-center gap-2">
-          <div className="w-12 h-12 rounded-2xl bg-[#01B4E4]/15 border border-[#01B4E4]/30 flex items-center justify-center">
-            <Sprout className="w-6 h-6 text-[#4FC3F7]" />
+        <div className="flex flex-col items-center text-center gap-4">
+          <OrbisLogo className="h-14" priority />
+          <div>
+            <h1 className="text-lg font-semibold text-white tracking-tight">Agrometeorologia</h1>
+            <p className="text-sm text-gray-400 mt-1">Entre para acompanhar suas estações em tempo real.</p>
           </div>
-          <h1 className="text-2xl font-bold text-white tracking-tight">Orbis Agrometeorologia</h1>
-          <p className="text-sm text-gray-400">Acesse o painel de monitoramento das estações</p>
         </div>
 
         {error && (
-          <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-sm text-red-300">
+          <div role="alert" className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-sm text-red-300">
             {error}
           </div>
         )}
 
         <div className="space-y-4">
           <div>
-            <label htmlFor="login-email" className="block text-xs font-medium text-gray-400 mb-1.5">
+            <label htmlFor="login-email" className={LABEL}>
               E-mail
             </label>
             <input
               id="login-email"
               type="email"
               required
+              autoFocus
               autoComplete="email"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
@@ -400,19 +459,29 @@ function LoginScreen() {
           </div>
 
           <div>
-            <label htmlFor="login-password" className="block text-xs font-medium text-gray-400 mb-1.5">
+            <label htmlFor="login-password" className={LABEL}>
               Senha
             </label>
-            <input
-              id="login-password"
-              type="password"
-              required
-              autoComplete="current-password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="••••••••"
-              className={`w-full ${INPUT}`}
-            />
+            <div className="relative">
+              <input
+                id="login-password"
+                type={showPassword ? 'text' : 'password'}
+                required
+                autoComplete="current-password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="••••••••"
+                className={`w-full pr-12 ${INPUT}`}
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword((v) => !v)}
+                aria-label={showPassword ? 'Ocultar senha' : 'Mostrar senha'}
+                className={`absolute right-2 top-1/2 -translate-y-1/2 p-2 rounded-lg text-gray-400 hover:text-white ${FOCUS}`}
+              >
+                {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
           </div>
         </div>
 
@@ -425,6 +494,63 @@ function LoginScreen() {
 }
 
 /* -------------------------------------------------------------------------- */
+/*  Cartão de sensor                                                          */
+/* -------------------------------------------------------------------------- */
+
+function SensorCard({
+  sensorKey,
+  value,
+  delta,
+  active,
+  loading,
+  onSelect,
+}: {
+  sensorKey: SensorKey;
+  value: number | null;
+  delta: number | null;
+  active: boolean;
+  loading: boolean;
+  onSelect: (k: SensorKey) => void;
+}) {
+  const item = SENSORS[sensorKey];
+  const Icon = item.icon;
+  const threshold = Math.pow(10, -item.decimals) / 2;
+  const TrendIcon = delta == null || Math.abs(delta) < threshold ? Minus : delta > 0 ? TrendingUp : TrendingDown;
+
+  return (
+    <button
+      type="button"
+      onClick={() => onSelect(sensorKey)}
+      aria-pressed={active}
+      title={`Ver gráfico de ${item.label}`}
+      className={`group p-3.5 rounded-2xl border text-left transition ${FOCUS} ${
+        active
+          ? 'bg-[#7C3AED]/15 border-[#8B5CF6] shadow-lg shadow-[#7C3AED]/15'
+          : 'bg-[#110D1B] border-[#272038] hover:border-[#4A3B78] hover:bg-[#161024]'
+      }`}
+    >
+      <div className="flex items-center justify-between mb-2">
+        <span className={`text-xs font-medium truncate ${active ? 'text-[#C4B5FD]' : 'text-gray-400'}`}>{item.label}</span>
+        <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-[#A78BFA]' : 'text-gray-500 group-hover:text-gray-300'}`} />
+      </div>
+      {loading && value == null ? (
+        <div className="h-7 w-20 rounded-md bg-[#272038] animate-pulse" />
+      ) : (
+        <div className="flex items-end justify-between gap-2">
+          <span className="text-lg font-bold text-white tabular-nums">{formatValue(value, item)}</span>
+          <TrendIcon
+            aria-hidden
+            className={`w-4 h-4 mb-0.5 shrink-0 ${
+              TrendIcon === Minus ? 'text-gray-600' : active ? 'text-[#C4B5FD]' : 'text-gray-400'
+            }`}
+          />
+        </div>
+      )}
+    </button>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
 /*  Dashboard principal                                                       */
 /* -------------------------------------------------------------------------- */
 
@@ -433,7 +559,8 @@ function Dashboard({ data }: { data: ReturnType<typeof useStationData> }) {
 
   const [selectedSensor, setSelectedSensor] = useState<SensorKey>('temperatura');
   const [selectedDate, setSelectedDate] = useState('');
-  const filterMode: '24h' | 'day' = selectedDate ? 'day' : '24h';
+  const [range, setRange] = useState<RangeKey>('24h');
+  const filterMode: RangeKey | 'day' = selectedDate ? 'day' : range;
 
   const parsed = useMemo<ParsedReading[]>(() => {
     const out: ParsedReading[] = [];
@@ -447,12 +574,37 @@ function Dashboard({ data }: { data: ReturnType<typeof useStationData> }) {
   const filtered = useMemo(() => {
     if (!parsed.length) return [];
     if (filterMode === 'day') return parsed.filter((r) => toDateKey(r.date) === selectedDate);
-    const cutoff = parsed[parsed.length - 1].date.getTime() - 24 * 60 * 60 * 1000;
+    const span = filterMode === '7d' ? 7 : 1;
+    const cutoff = parsed[parsed.length - 1].date.getTime() - span * 24 * 60 * 60 * 1000;
     return parsed.filter((r) => r.date.getTime() >= cutoff);
   }, [parsed, filterMode, selectedDate]);
 
   const meta = SENSORS[selectedSensor];
   const latest = filtered.length ? filtered[filtered.length - 1] : null;
+  const latestOverall = parsed.length ? parsed[parsed.length - 1] : null;
+
+  const stale = latestOverall ? (Date.now() - latestOverall.date.getTime()) / 60000 > STALE_AFTER_MIN : false;
+
+  /** Última leitura válida e variação em relação à anterior, por sensor. */
+  const trends = useMemo(() => {
+    const out = {} as Record<SensorKey, { value: number | null; delta: number | null }>;
+    for (const key of SENSOR_KEYS) {
+      let value: number | null = null;
+      let delta: number | null = null;
+      for (let i = filtered.length - 1; i >= 0; i--) {
+        const v = filtered[i][key];
+        if (v == null || !Number.isFinite(v)) continue;
+        if (value == null) {
+          value = v;
+        } else {
+          delta = value - v;
+          break;
+        }
+      }
+      out[key] = { value, delta };
+    }
+    return out;
+  }, [filtered]);
 
   const values = useMemo(
     () => filtered.map((r) => r[selectedSensor]).filter((v): v is number => v != null && Number.isFinite(v)),
@@ -473,8 +625,11 @@ function Dashboard({ data }: { data: ReturnType<typeof useStationData> }) {
   }, [values]);
 
   const chartData = useMemo(() => {
+    const showDate = filterMode === '7d';
     const labels = filtered.map((r) =>
-      r.date.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })
+      showDate
+        ? r.date.toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+        : r.date.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })
     );
     const points = filtered.map((r) => {
       const val = r[selectedSensor];
@@ -487,18 +642,27 @@ function Dashboard({ data }: { data: ReturnType<typeof useStationData> }) {
         {
           label: `${meta.label}${meta.unit ? ` (${meta.unit})` : ''}`,
           data: points,
-          borderColor: '#01B4E4',
-          backgroundColor: 'rgba(1, 180, 228, 0.14)',
+          borderColor: '#8B5CF6',
+          backgroundColor: (ctx: { chart: ChartJS }) => {
+            const { ctx: c, chartArea } = ctx.chart;
+            if (!chartArea) return 'rgba(124, 58, 237, 0.15)';
+            const g = c.createLinearGradient(0, chartArea.top, 0, chartArea.bottom);
+            g.addColorStop(0, 'rgba(139, 92, 246, 0.38)');
+            g.addColorStop(1, 'rgba(139, 92, 246, 0)');
+            return g;
+          },
           borderWidth: 2,
           pointRadius: points.length > 80 ? 0 : 2.5,
           pointHoverRadius: 5,
+          pointBackgroundColor: '#C4B5FD',
+          pointBorderColor: '#07050D',
           tension: 0.3,
           fill: true,
           spanGaps: true,
         },
       ],
     };
-  }, [filtered, selectedSensor, meta]);
+  }, [filtered, selectedSensor, meta, filterMode]);
 
   const chartOptions = useMemo<ChartOptions<'line'>>(
     () => ({
@@ -508,11 +672,13 @@ function Dashboard({ data }: { data: ReturnType<typeof useStationData> }) {
       plugins: {
         legend: { display: false },
         tooltip: {
-          backgroundColor: '#1E1E1E',
-          borderColor: '#374151',
+          backgroundColor: '#110D1B',
+          borderColor: '#4A3B78',
           borderWidth: 1,
-          titleColor: '#9CA3AF',
+          padding: 10,
+          titleColor: '#A78BFA',
           bodyColor: '#F9FAFB',
+          displayColors: false,
           callbacks: {
             title: (items) => {
               const idx = items[0]?.dataIndex ?? 0;
@@ -525,11 +691,11 @@ function Dashboard({ data }: { data: ReturnType<typeof useStationData> }) {
       },
       scales: {
         x: {
-          grid: { color: 'rgba(255,255,255,0.05)' },
-          ticks: { color: '#9CA3AF', maxTicksLimit: 10 },
+          grid: { color: 'rgba(167,139,250,0.06)' },
+          ticks: { color: '#9CA3AF', maxTicksLimit: 10, maxRotation: 0 },
         },
         y: {
-          grid: { color: 'rgba(255,255,255,0.05)' },
+          grid: { color: 'rgba(167,139,250,0.06)' },
           ticks: { color: '#9CA3AF' },
         },
       },
@@ -537,13 +703,39 @@ function Dashboard({ data }: { data: ReturnType<typeof useStationData> }) {
     [filtered, meta]
   );
 
+  const stationName = stations.find((s) => s.id === selectedStation)?.name;
+  const periodLabel = filterMode === 'day' ? 'no dia selecionado' : filterMode === '7d' ? 'nos últimos 7 dias' : 'nas últimas 24 horas';
+
+  const segment = (on: boolean) =>
+    `px-3 py-1.5 rounded-lg text-sm transition ${FOCUS} ${
+      on ? 'bg-[#7C3AED] text-white font-medium shadow' : 'text-gray-300 hover:text-white hover:bg-white/5'
+    }`;
+
+  if (stations.length === 0 && !loading && !error) {
+    return (
+      <div className={`${SURFACE} p-10 text-center space-y-3`}>
+        <div className="mx-auto w-14 h-14 rounded-2xl bg-[#7C3AED]/15 border border-[#7C3AED]/30 flex items-center justify-center">
+          <MapPin className="w-6 h-6 text-[#A78BFA]" />
+        </div>
+        <h2 className="text-lg font-semibold text-white">Nenhuma estação disponível</h2>
+        <p className="text-sm text-gray-400 max-w-md mx-auto">
+          Sua conta ainda não tem estações vinculadas. Fale com o administrador da Orbis para liberar o acesso.
+        </p>
+        <button type="button" onClick={refresh} className={`${BTN_GHOST} px-4 py-2 text-sm`}>
+          <RefreshCw className="w-4 h-4" />
+          Verificar novamente
+        </button>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6">
       {/* Barra de controles */}
-      <div className="bg-[#1E1E1E] border border-gray-800 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex flex-wrap items-center gap-3">
+      <div className={`${SURFACE} p-4 flex flex-wrap items-end justify-between gap-4`}>
+        <div className="flex flex-wrap items-end gap-4">
           <div>
-            <label htmlFor="station-select" className="block text-[11px] uppercase tracking-wider text-gray-400 mb-1">
+            <label htmlFor="station-select" className="block text-xs font-medium text-gray-400 mb-1.5">
               Estação
             </label>
             <select
@@ -551,9 +743,9 @@ function Dashboard({ data }: { data: ReturnType<typeof useStationData> }) {
               value={selectedStation}
               onChange={(e) => setSelectedStation(e.target.value)}
               disabled={stations.length === 0}
-              className="px-3 py-2 rounded-xl bg-[#121212] border border-gray-700 text-sm text-white min-w-[200px]"
+              className={`px-3 py-2 rounded-xl text-sm min-w-[200px] ${FIELD} ${FOCUS}`}
             >
-              {stations.length === 0 && <option value="">Nenhuma estação disponível</option>}
+              {stations.length === 0 && <option value="">Carregando...</option>}
               {stations.map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.name}
@@ -563,169 +755,188 @@ function Dashboard({ data }: { data: ReturnType<typeof useStationData> }) {
           </div>
 
           <div>
-            <label htmlFor="date-filter" className="block text-[11px] uppercase tracking-wider text-gray-400 mb-1">
-              Período
-            </label>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setSelectedDate('')}
-                className={`px-3 py-2 rounded-xl text-sm border transition ${
-                  filterMode === '24h'
-                    ? 'bg-[#01B4E4]/15 border-[#01B4E4] text-[#4FC3F7] font-medium'
-                    : 'bg-[#121212] border-gray-700 text-gray-300 hover:border-gray-600'
-                }`}
-              >
-                Últimas 24h
-              </button>
+            <span className="block text-xs font-medium text-gray-400 mb-1.5">Período</span>
+            <div className="flex flex-wrap items-center gap-2">
+              <div role="group" aria-label="Período rápido" className="flex p-1 rounded-xl bg-[#07050D] border border-[#2E2646]">
+                <button
+                  type="button"
+                  aria-pressed={filterMode === '24h'}
+                  onClick={() => {
+                    setRange('24h');
+                    setSelectedDate('');
+                  }}
+                  className={segment(filterMode === '24h')}
+                >
+                  24 horas
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={filterMode === '7d'}
+                  onClick={() => {
+                    setRange('7d');
+                    setSelectedDate('');
+                  }}
+                  className={segment(filterMode === '7d')}
+                >
+                  7 dias
+                </button>
+              </div>
               <input
                 id="date-filter"
                 type="date"
+                aria-label="Filtrar por dia"
                 value={selectedDate}
                 onChange={(e) => setSelectedDate(e.target.value)}
-                className="px-3 py-2 rounded-xl bg-[#121212] border border-gray-700 text-sm text-white"
+                className={`px-3 py-2 rounded-xl text-sm [color-scheme:dark] ${FIELD} ${FOCUS} ${
+                  filterMode === 'day' ? '!border-[#8B5CF6]' : ''
+                }`}
               />
+              {filterMode === 'day' && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedDate('')}
+                  className={`${BTN_GHOST} px-2.5 py-2 text-xs`}
+                  aria-label="Limpar filtro de dia"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  Limpar dia
+                </button>
+              )}
             </div>
           </div>
         </div>
 
         <div className="flex items-center gap-3">
-          {lastUpdate && (
-            <span className="text-xs text-gray-400">
-              Atualizado às {lastUpdate.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}
+          <div className="text-right text-xs leading-tight" aria-live="polite">
+            {latestOverall && (
+              <div className="flex items-center justify-end gap-1.5">
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    stale ? 'bg-amber-400' : 'bg-emerald-400 shadow-[0_0_8px] shadow-emerald-400/70'
+                  }`}
+                />
+                <span className={stale ? 'text-amber-300' : 'text-gray-200'}>
+                  {stale ? 'Sem leituras recentes' : 'Estação ativa'}
+                </span>
+              </div>
+            )}
+            <span className="text-gray-500">
+              {latestOverall ? `Última leitura ${timeAgo(latestOverall.date)}` : ''}
+              {lastUpdate && !latestOverall
+                ? `Atualizado às ${lastUpdate.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`
+                : ''}
             </span>
-          )}
-          <button
-            type="button"
-            onClick={refresh}
-            disabled={loading}
-            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-[#121212] hover:bg-gray-800 border border-gray-700 text-sm text-gray-200 disabled:opacity-50 transition"
-          >
-            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin text-[#4FC3F7]' : ''}`} />
-            Atualizar
+          </div>
+          <button type="button" onClick={refresh} disabled={loading} className={`${BTN_GHOST} px-3.5 py-2 text-sm`}>
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin text-[#A78BFA]' : ''}`} />
+            {loading ? 'Atualizando' : 'Atualizar'}
           </button>
         </div>
       </div>
 
       {error && (
-        <div className="p-4 rounded-2xl bg-red-500/10 border border-red-500/30 text-sm text-red-300">{error}</div>
+        <div
+          role="alert"
+          className="p-4 rounded-2xl bg-red-500/10 border border-red-500/30 text-sm text-red-300 flex items-center justify-between gap-3"
+        >
+          <span>{error}</span>
+          <button type="button" onClick={refresh} className="shrink-0 underline underline-offset-2 hover:text-red-200">
+            Tentar de novo
+          </button>
+        </div>
       )}
 
       {/* Cards de sensores — Atmosfera */}
-      <div>
-        <h2 className="text-xs font-semibold uppercase tracking-wider text-gray-400 mb-3">
-          Atmosfera & Superfície
+      <section aria-labelledby="sec-air">
+        <h2 id="sec-air" className="text-sm font-semibold text-gray-300 mb-3">
+          Atmosfera e superfície
         </h2>
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-3">
-          {AIR_KEYS.map((key) => {
-            const item = SENSORS[key];
-            const Icon = item.icon;
-            const active = selectedSensor === key;
-            const val = latest ? latest[key] : null;
-            return (
-              <button
-                key={key}
-                type="button"
-                onClick={() => setSelectedSensor(key)}
-                className={`p-3.5 rounded-2xl border text-left transition ${
-                  active
-                    ? 'bg-[#01B4E4]/15 border-[#01B4E4] shadow-lg shadow-[#01B4E4]/10'
-                    : 'bg-[#1E1E1E] border-gray-800 hover:border-gray-700'
-                }`}
-              >
-                <div className="flex items-center justify-between text-gray-400 mb-2">
-                  <span className="text-xs font-medium truncate">{item.label}</span>
-                  <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-[#4FC3F7]' : 'text-gray-500'}`} />
-                </div>
-                <div className="text-lg font-bold text-white tabular-nums">
-                  {formatValue(val, item)}
-                </div>
-              </button>
-            );
-          })}
+          {AIR_KEYS.map((key) => (
+            <SensorCard
+              key={key}
+              sensorKey={key}
+              value={trends[key].value}
+              delta={trends[key].delta}
+              active={selectedSensor === key}
+              loading={loading}
+              onSelect={setSelectedSensor}
+            />
+          ))}
         </div>
-      </div>
+      </section>
 
       {/* Cards de sensores — Solo */}
-      <div>
-        <h2 className="text-xs font-semibold uppercase tracking-wider text-gray-400 mb-3">Solo</h2>
-        <div className="grid grid-cols-2 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-          {SOIL_KEYS.map((key) => {
-            const item = SENSORS[key];
-            const Icon = item.icon;
-            const active = selectedSensor === key;
-            const val = latest ? latest[key] : null;
-            return (
-              <button
-                key={key}
-                type="button"
-                onClick={() => setSelectedSensor(key)}
-                className={`p-3.5 rounded-2xl border text-left transition ${
-                  active
-                    ? 'bg-[#01B4E4]/15 border-[#01B4E4] shadow-lg shadow-[#01B4E4]/10'
-                    : 'bg-[#1E1E1E] border-gray-800 hover:border-gray-700'
-                }`}
-              >
-                <div className="flex items-center justify-between text-gray-400 mb-2">
-                  <span className="text-xs font-medium truncate">{item.label}</span>
-                  <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-[#4FC3F7]' : 'text-gray-500'}`} />
-                </div>
-                <div className="text-lg font-bold text-white tabular-nums">
-                  {formatValue(val, item)}
-                </div>
-              </button>
-            );
-          })}
+      <section aria-labelledby="sec-soil">
+        <h2 id="sec-soil" className="text-sm font-semibold text-gray-300 mb-3">
+          Solo
+        </h2>
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          {SOIL_KEYS.map((key) => (
+            <SensorCard
+              key={key}
+              sensorKey={key}
+              value={trends[key].value}
+              delta={trends[key].delta}
+              active={selectedSensor === key}
+              loading={loading}
+              onSelect={setSelectedSensor}
+            />
+          ))}
         </div>
-      </div>
+      </section>
 
       {/* Gráfico principal + estatísticas */}
-      <div className="bg-[#1E1E1E] border border-gray-800 rounded-2xl p-5 space-y-4">
+      <section className={`${SURFACE} p-5 space-y-4`}>
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
-            <h3 className="text-base font-semibold text-white">
-              Série Temporal — {meta.label}
-            </h3>
+            <h3 className="text-base font-semibold text-white">{meta.label}</h3>
             <p className="text-xs text-gray-400">
-              {filtered.length} leituras registradas no período selecionado
+              {stationName ? `${stationName} · ` : ''}
+              {filtered.length} leituras {periodLabel}
             </p>
           </div>
 
-          <div className="flex items-center gap-4 text-xs">
-            <div className="px-3 py-1.5 rounded-xl bg-[#121212] border border-gray-800">
-              <span className="text-gray-400 mr-1.5">Mín:</span>
-              <span className="font-semibold text-white">{formatValue(stats.min, meta)}</span>
-            </div>
-            <div className="px-3 py-1.5 rounded-xl bg-[#121212] border border-gray-800">
-              <span className="text-gray-400 mr-1.5">Méd:</span>
-              <span className="font-semibold text-white">{formatValue(stats.avg, meta)}</span>
-            </div>
-            <div className="px-3 py-1.5 rounded-xl bg-[#121212] border border-gray-800">
-              <span className="text-gray-400 mr-1.5">Máx:</span>
-              <span className="font-semibold text-white">{formatValue(stats.max, meta)}</span>
-            </div>
+          <div className="flex items-center gap-2 text-xs">
+            {(
+              [
+                ['Mínima', stats.min],
+                ['Média', stats.avg],
+                ['Máxima', stats.max],
+              ] as const
+            ).map(([label, v]) => (
+              <div key={label} className="px-3 py-1.5 rounded-xl bg-[#07050D] border border-[#272038]">
+                <span className="text-gray-400 mr-1.5">{label}</span>
+                <span className="font-semibold text-white tabular-nums">{formatValue(v, meta)}</span>
+              </div>
+            ))}
           </div>
         </div>
 
-        <div className="h-80 w-full">
+        <div className="h-72 sm:h-80 w-full">
           {values.length > 0 ? (
             <Line data={chartData} options={chartOptions} />
           ) : (
-            <div className="h-full flex items-center justify-center text-sm text-gray-500 border border-dashed border-gray-800 rounded-xl">
-              {loading
-                ? 'Carregando leituras da estação...'
-                : 'Nenhuma leitura válida disponível para este sensor no período.'}
+            <div className="h-full flex flex-col items-center justify-center gap-1 text-sm text-gray-400 border border-dashed border-[#272038] rounded-xl text-center px-4">
+              {loading ? (
+                <span className="animate-pulse">Carregando leituras da estação...</span>
+              ) : (
+                <>
+                  <span>Sem leituras de {meta.label.toLowerCase()} {periodLabel}.</span>
+                  <span className="text-xs text-gray-500">Experimente outro período ou outro sensor.</span>
+                </>
+              )}
             </div>
           )}
         </div>
-      </div>
+      </section>
 
       {/* Relatórios PDF */}
       {pdfs.length > 0 && (
-        <div className="bg-[#1E1E1E] border border-gray-800 rounded-2xl p-5 space-y-3">
+        <section className={`${SURFACE} p-5 space-y-3`}>
           <h3 className="text-sm font-semibold text-white flex items-center gap-2">
-            <FileText className="w-4 h-4 text-[#4FC3F7]" />
-            Relatórios & Boletins ({pdfs.length})
+            <FileText className="w-4 h-4 text-[#A78BFA]" />
+            Relatórios e boletins ({pdfs.length})
           </h3>
           <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
             {pdfs.map((pdf) => (
@@ -734,14 +945,15 @@ function Dashboard({ data }: { data: ReturnType<typeof useStationData> }) {
                 href={pdf.webViewLink}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="flex items-center gap-3 p-3 rounded-xl bg-[#121212] hover:bg-gray-800/80 border border-gray-800 hover:border-gray-700 transition"
+                title={pdf.name}
+                className={`flex items-center gap-3 p-3 rounded-xl bg-[#07050D] hover:bg-[#1A1429] border border-[#272038] hover:border-[#4A3B78] transition ${FOCUS}`}
               >
-                <FileText className="w-5 h-5 text-red-400 shrink-0" />
+                <FileText className="w-5 h-5 text-[#A78BFA] shrink-0" />
                 <span className="text-sm text-gray-200 truncate">{pdf.name}</span>
               </a>
             ))}
           </div>
-        </div>
+        </section>
       )}
     </div>
   );
@@ -769,6 +981,14 @@ function AdminPanel({ user, onUsersChanged }: { user: User; onUsersChanged: () =
   const [editLabel, setEditLabel] = useState('');
   const [editFolder, setEditFolder] = useState('');
   const [editPassword, setEditPassword] = useState('');
+
+  const cellInput = `px-2 py-1 rounded-lg w-full text-white ${FIELD} ${FOCUS}`;
+
+  useEffect(() => {
+    if (!feedback || feedback.type === 'err') return;
+    const t = setTimeout(() => setFeedback(null), 4000);
+    return () => clearTimeout(t);
+  }, [feedback]);
 
   const fetchUsers = useCallback(async () => {
     setLoading(true);
@@ -869,7 +1089,7 @@ function AdminPanel({ user, onUsersChanged }: { user: User; onUsersChanged: () =
   }
 
   async function handleDelete(u: AdminUser) {
-    if (!confirm(`Excluir o acesso de ${u.name || u.email}?`)) return;
+    if (!confirm(`Excluir o acesso de ${u.name || u.email}? Essa ação não pode ser desfeita.`)) return;
     setFeedback(null);
     try {
       const res = await authFetch(user, `/api/admin/users?uid=${encodeURIComponent(u.uid)}`, {
@@ -890,30 +1110,32 @@ function AdminPanel({ user, onUsersChanged }: { user: User; onUsersChanged: () =
     <div className="space-y-6">
       {feedback && (
         <div
-          className={`p-3.5 rounded-xl border text-sm ${
+          role={feedback.type === 'err' ? 'alert' : 'status'}
+          className={`p-3.5 rounded-xl border text-sm flex items-center justify-between gap-3 ${
             feedback.type === 'ok'
               ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
               : 'bg-red-500/10 border-red-500/30 text-red-300'
           }`}
         >
-          {feedback.text}
+          <span>{feedback.text}</span>
+          <button type="button" onClick={() => setFeedback(null)} aria-label="Fechar aviso" className={`p-1 rounded ${FOCUS}`}>
+            <X className="w-4 h-4" />
+          </button>
         </div>
       )}
 
       {/* Formulário novo cliente */}
-      <form
-        onSubmit={handleCreate}
-        className="bg-[#1E1E1E] border border-gray-800 rounded-2xl p-6 space-y-4"
-      >
+      <form onSubmit={handleCreate} className={`${SURFACE} p-6 space-y-4`}>
         <h2 className="text-base font-semibold text-white flex items-center gap-2">
-          <UserPlus className="w-5 h-5 text-[#4FC3F7]" />
-          Cadastrar Novo Cliente
+          <UserPlus className="w-5 h-5 text-[#A78BFA]" />
+          Cadastrar novo cliente
         </h2>
 
         <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
           <input
             type="text"
             required
+            aria-label="Nome do cliente"
             placeholder="Nome do cliente"
             value={name}
             onChange={(e) => setName(e.target.value)}
@@ -922,6 +1144,7 @@ function AdminPanel({ user, onUsersChanged }: { user: User; onUsersChanged: () =
           <input
             type="email"
             required
+            aria-label="E-mail de acesso"
             placeholder="E-mail de acesso"
             value={email}
             onChange={(e) => setEmail(e.target.value)}
@@ -932,6 +1155,7 @@ function AdminPanel({ user, onUsersChanged }: { user: User; onUsersChanged: () =
               type="text"
               required
               minLength={6}
+              aria-label="Senha"
               placeholder="Senha (mín. 6 caracteres)"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
@@ -941,13 +1165,15 @@ function AdminPanel({ user, onUsersChanged }: { user: User; onUsersChanged: () =
               type="button"
               onClick={() => setPassword(generatePassword())}
               title="Gerar senha aleatória"
-              className="px-3 rounded-xl bg-[#121212] hover:bg-gray-800 border border-gray-700 text-gray-300"
+              aria-label="Gerar senha aleatória"
+              className={`${BTN_GHOST} px-3`}
             >
               <Dices className="w-4 h-4" />
             </button>
           </div>
           <input
             type="text"
+            aria-label="Rótulo do painel"
             placeholder="Rótulo do painel (ex: Fazenda Santa Luzia)"
             value={driveLabel}
             onChange={(e) => setDriveLabel(e.target.value)}
@@ -956,6 +1182,7 @@ function AdminPanel({ user, onUsersChanged }: { user: User; onUsersChanged: () =
           <input
             type="text"
             required
+            aria-label="ID ou URL da pasta no Google Drive"
             placeholder="ID ou URL da pasta no Google Drive"
             value={rootFolderId}
             onChange={(e) => setRootFolderId(e.target.value)}
@@ -964,6 +1191,7 @@ function AdminPanel({ user, onUsersChanged }: { user: User; onUsersChanged: () =
           {folders.length > 0 && (
             <select
               value=""
+              aria-label="Selecionar pasta compartilhada"
               onChange={(e) => {
                 if (e.target.value) setRootFolderId(e.target.value);
               }}
@@ -980,49 +1208,57 @@ function AdminPanel({ user, onUsersChanged }: { user: User; onUsersChanged: () =
         </div>
 
         <button type="submit" disabled={saving} className={`px-5 py-2.5 text-sm ${BTN_PRIMARY}`}>
-          {saving ? 'Salvando...' : 'Criar Acesso'}
+          {saving ? 'Salvando...' : 'Criar acesso'}
         </button>
       </form>
 
       {/* Lista de clientes */}
-      <div className="bg-[#1E1E1E] border border-gray-800 rounded-2xl p-6 space-y-4">
+      <div className={`${SURFACE} p-6 space-y-4`}>
         <div className="flex items-center justify-between">
           <h2 className="text-base font-semibold text-white flex items-center gap-2">
-            <FolderKanban className="w-5 h-5 text-[#4FC3F7]" />
-            Usuários Cadastrados ({users.length})
+            <FolderKanban className="w-5 h-5 text-[#A78BFA]" />
+            Usuários cadastrados ({users.length})
           </h2>
-          {loading && <span className="text-xs text-gray-400">Carregando...</span>}
+          {loading && <span className="text-xs text-gray-400 animate-pulse">Carregando...</span>}
         </div>
 
         <div className="overflow-x-auto">
           <table className="w-full text-left text-sm">
             <thead>
-              <tr className="border-b border-gray-800 text-gray-400 text-xs uppercase">
-                <th className="py-3 px-2">Nome</th>
-                <th className="py-3 px-2">E-mail</th>
-                <th className="py-3 px-2">Painel</th>
-                <th className="py-3 px-2">Pasta Drive (ID)</th>
-                <th className="py-3 px-2 text-right">Ações</th>
+              <tr className="border-b border-[#272038] text-gray-400 text-xs">
+                <th className="py-3 px-2 font-medium">Nome</th>
+                <th className="py-3 px-2 font-medium">E-mail</th>
+                <th className="py-3 px-2 font-medium">Painel</th>
+                <th className="py-3 px-2 font-medium">Pasta Drive (ID)</th>
+                <th className="py-3 px-2 font-medium text-right">Ações</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-gray-800/70">
+            <tbody className="divide-y divide-[#272038]/70">
+              {users.length === 0 && !loading && (
+                <tr>
+                  <td colSpan={5} className="py-8 text-center text-gray-500">
+                    Nenhum usuário cadastrado ainda.
+                  </td>
+                </tr>
+              )}
               {users.map((u) => {
                 const isEditing = editingUid === u.uid;
                 return (
-                  <tr key={u.uid} className="hover:bg-white/[0.02]">
+                  <tr key={u.uid} className="hover:bg-[#7C3AED]/[0.05] transition">
                     <td className="py-3 px-2 text-white font-medium">
                       {isEditing ? (
                         <input
+                          aria-label="Nome"
                           value={editName}
                           onChange={(e) => setEditName(e.target.value)}
-                          className="px-2 py-1 rounded bg-[#121212] border border-gray-700 text-white w-full"
+                          className={cellInput}
                         />
                       ) : (
                         <>
                           {u.name}{' '}
                           {u.role === 'admin' && (
-                            <span className="ml-1.5 px-2 py-0.5 text-[10px] rounded-full bg-[#01B4E4]/20 text-[#4FC3F7]">
-                              ADMIN
+                            <span className="ml-1.5 px-2 py-0.5 text-[10px] rounded-full bg-[#7C3AED]/25 text-[#C4B5FD]">
+                              Admin
                             </span>
                           )}
                         </>
@@ -1032,9 +1268,10 @@ function AdminPanel({ user, onUsersChanged }: { user: User; onUsersChanged: () =
                     <td className="py-3 px-2 text-gray-300">
                       {isEditing ? (
                         <input
+                          aria-label="Rótulo do painel"
                           value={editLabel}
                           onChange={(e) => setEditLabel(e.target.value)}
-                          className="px-2 py-1 rounded bg-[#121212] border border-gray-700 text-white w-full"
+                          className={cellInput}
                         />
                       ) : (
                         u.driveLabel || '--'
@@ -1044,16 +1281,18 @@ function AdminPanel({ user, onUsersChanged }: { user: User; onUsersChanged: () =
                       {isEditing ? (
                         <div className="space-y-1">
                           <input
+                            aria-label="ID da pasta"
                             value={editFolder}
                             onChange={(e) => setEditFolder(e.target.value)}
                             placeholder="ID da pasta"
-                            className="px-2 py-1 rounded bg-[#121212] border border-gray-700 text-white w-full"
+                            className={cellInput}
                           />
                           <input
+                            aria-label="Nova senha"
                             value={editPassword}
                             onChange={(e) => setEditPassword(e.target.value)}
                             placeholder="Nova senha (opcional)"
-                            className="px-2 py-1 rounded bg-[#121212] border border-gray-700 text-white w-full"
+                            className={cellInput}
                           />
                         </div>
                       ) : (
@@ -1068,16 +1307,18 @@ function AdminPanel({ user, onUsersChanged }: { user: User; onUsersChanged: () =
                               type="button"
                               onClick={() => saveEdit(u.uid)}
                               disabled={saving}
-                              className="p-1.5 rounded-lg bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30"
+                              className={`p-1.5 rounded-lg bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30 ${FOCUS}`}
                               title="Salvar"
+                              aria-label="Salvar"
                             >
                               <Check className="w-4 h-4" />
                             </button>
                             <button
                               type="button"
                               onClick={() => setEditingUid(null)}
-                              className="p-1.5 rounded-lg bg-gray-700/50 text-gray-300 hover:bg-gray-700"
+                              className={`p-1.5 rounded-lg bg-gray-700/50 text-gray-300 hover:bg-gray-700 ${FOCUS}`}
                               title="Cancelar"
+                              aria-label="Cancelar"
                             >
                               <X className="w-4 h-4" />
                             </button>
@@ -1087,8 +1328,9 @@ function AdminPanel({ user, onUsersChanged }: { user: User; onUsersChanged: () =
                             <button
                               type="button"
                               onClick={() => startEdit(u)}
-                              className="p-1.5 rounded-lg hover:bg-gray-800 text-gray-400 hover:text-white"
+                              className={`p-1.5 rounded-lg hover:bg-[#7C3AED]/20 text-gray-400 hover:text-white ${FOCUS}`}
                               title="Editar"
+                              aria-label={`Editar ${u.name || u.email}`}
                             >
                               <Pencil className="w-4 h-4" />
                             </button>
@@ -1096,8 +1338,9 @@ function AdminPanel({ user, onUsersChanged }: { user: User; onUsersChanged: () =
                               <button
                                 type="button"
                                 onClick={() => handleDelete(u)}
-                                className="p-1.5 rounded-lg hover:bg-red-500/20 text-gray-400 hover:text-red-300"
+                                className={`p-1.5 rounded-lg hover:bg-red-500/20 text-gray-400 hover:text-red-300 ${FOCUS}`}
                                 title="Excluir"
+                                aria-label={`Excluir ${u.name || u.email}`}
                               >
                                 <Trash2 className="w-4 h-4" />
                               </button>
@@ -1150,8 +1393,9 @@ export default function HomePage() {
 
   if (!authReady) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-[#121212] text-gray-400 text-sm">
-        Inicializando Orbis...
+      <div className="min-h-screen flex flex-col items-center justify-center gap-4 bg-[#07050D] text-gray-400 text-sm">
+        <OrbisLogo className="h-12 animate-pulse" priority />
+        <span>Carregando seu painel...</span>
       </div>
     );
   }
@@ -1161,46 +1405,42 @@ export default function HomePage() {
   }
 
   const isAdmin = profile?.role?.trim().toLowerCase() === 'admin';
+  const tabClass = (on: boolean) =>
+    `inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition ${FOCUS} ${
+      on ? 'bg-[#7C3AED] text-white shadow' : 'text-gray-400 hover:text-white'
+    }`;
 
   return (
-    <div className="min-h-screen bg-[#121212] text-gray-100">
-      <header className="border-b border-gray-800 bg-[#1E1E1E]/90 backdrop-blur sticky top-0 z-20">
+    <div className="min-h-screen bg-[#07050D] text-gray-100">
+      <header className="border-b border-[#272038] bg-[#0D0915]/85 backdrop-blur sticky top-0 z-20">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-[#01B4E4]/15 border border-[#01B4E4]/30 flex items-center justify-center">
-              <Sprout className="w-5 h-5 text-[#4FC3F7]" />
-            </div>
-            <div>
-              <span className="font-bold text-white tracking-tight">{stationData.driveName}</span>
-              <span className="hidden sm:inline text-xs text-gray-400 ml-2">
-                Telemetria Agrometeorológica
-              </span>
+          <div className="flex items-center gap-4 min-w-0">
+            <OrbisLogo className="h-8 hidden sm:block" priority />
+            <OrbisMark className="h-9 w-9 sm:hidden" />
+            <div className="hidden sm:block h-6 w-px bg-[#272038]" />
+            <div className="min-w-0 leading-tight">
+              <span className="block font-semibold text-white truncate">{stationData.driveName}</span>
+              <span className="hidden sm:block text-xs text-gray-400">Telemetria agrometeorológica</span>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
             {isAdmin && (
-              <nav className="flex items-center bg-[#121212] p-1 rounded-xl border border-gray-800 mr-2">
+              <nav aria-label="Seções" className="flex items-center bg-[#07050D] p-1 rounded-xl border border-[#272038] mr-1">
                 <button
                   type="button"
+                  aria-current={tab === 'dashboard' ? 'page' : undefined}
                   onClick={() => setTab('dashboard')}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition ${
-                    tab === 'dashboard'
-                      ? 'bg-[#01B4E4] text-white'
-                      : 'text-gray-400 hover:text-white'
-                  }`}
+                  className={tabClass(tab === 'dashboard')}
                 >
                   <LayoutDashboard className="w-3.5 h-3.5" />
                   Painel
                 </button>
                 <button
                   type="button"
+                  aria-current={tab === 'admin' ? 'page' : undefined}
                   onClick={() => setTab('admin')}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition ${
-                    tab === 'admin'
-                      ? 'bg-[#01B4E4] text-white'
-                      : 'text-gray-400 hover:text-white'
-                  }`}
+                  className={tabClass(tab === 'admin')}
                 >
                   <Shield className="w-3.5 h-3.5" />
                   Admin
@@ -1211,10 +1451,11 @@ export default function HomePage() {
             <button
               type="button"
               onClick={() => signOut(auth)}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#121212] hover:bg-gray-800 border border-gray-800 text-xs text-gray-300 transition"
+              title={user.email ?? 'Sair'}
+              className={`${BTN_GHOST} px-3 py-2 text-xs`}
             >
               <LogOut className="w-3.5 h-3.5" />
-              Sair
+              <span className="hidden sm:inline">Sair</span>
             </button>
           </div>
         </div>
@@ -1227,6 +1468,10 @@ export default function HomePage() {
           <Dashboard data={stationData} />
         )}
       </main>
+
+      <footer className="max-w-7xl mx-auto px-4 sm:px-6 pb-8 text-center text-xs text-gray-600">
+        Orbis Agrometeorologia · dados atualizados automaticamente a cada 5 minutos
+      </footer>
     </div>
   );
 }
