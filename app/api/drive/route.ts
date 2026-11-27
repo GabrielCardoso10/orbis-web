@@ -127,7 +127,7 @@ export async function GET(req: NextRequest) {
         ""
       ).trim();
 
-      let driveName = userData.driveLabel || userData.name || "Orbis";
+      let rootName = "";
       if (rootFolderId && !rootFolderId.startsWith("0A")) {
         try {
           const rootMeta = await drive.files.get({
@@ -135,13 +135,14 @@ export async function GET(req: NextRequest) {
             fields: "id, name",
             supportsAllDrives: true,
           });
-          if (!userData.driveLabel && rootMeta.data.name) {
-            driveName = rootMeta.data.name;
-          }
+          rootName = rootMeta.data.name || "";
         } catch {
           // Ignora falha de metadado da pasta raiz
         }
       }
+
+      const driveName =
+        userData.driveLabel || rootName || userData.name || "Orbis";
 
       const query =
         !rootFolderId || rootFolderId.startsWith("0A")
@@ -159,12 +160,17 @@ export async function GET(req: NextRequest) {
 
       const allFolders = foldersRes.data.files || [];
       const folderIds = new Set(allFolders.map((f) => f.id));
-      const stations =
+      let stations =
         !rootFolderId || rootFolderId.startsWith("0A")
           ? allFolders.filter(
               (f) => !f.parents || !f.parents.some((p) => folderIds.has(p))
             )
           : allFolders;
+
+      // Fallback: se não houver subpastas dentro de rootFolderId, usa a própria pasta como estação única
+      if (stations.length === 0 && rootFolderId && !rootFolderId.startsWith("0A")) {
+        stations = [{ id: rootFolderId, name: rootName || driveName }];
+      }
 
       return NextResponse.json({
         driveName,
@@ -205,18 +211,32 @@ export async function GET(req: NextRequest) {
             f.webViewLink || `https://drive.google.com/file/d/${f.id}/view`,
         }));
 
-      const dataFiles = allFiles.filter((f) =>
-        /\.(csv|txt|log|dat)$/i.test(f.name || "")
+      const dataFiles = allFiles.filter(
+        (f) =>
+          /\.(csv|txt|log|dat)$/i.test(f.name || "") ||
+          f.mimeType === "application/vnd.google-apps.spreadsheet"
       );
 
       let readings: any[] = [];
       for (const file of dataFiles.slice(0, 5)) {
         if (!file.id) continue;
-        const contentRes = await drive.files.get(
-          { fileId: file.id, alt: "media", supportsAllDrives: true },
-          { responseType: "text" }
-        );
-        const parsed = parseReadingsFromText(String(contentRes.data || ""));
+
+        let rawText = "";
+        if (file.mimeType === "application/vnd.google-apps.spreadsheet") {
+          const exportRes = await drive.files.export(
+            { fileId: file.id, mimeType: "text/csv" },
+            { responseType: "text" }
+          );
+          rawText = String(exportRes.data || "");
+        } else {
+          const contentRes = await drive.files.get(
+            { fileId: file.id, alt: "media", supportsAllDrives: true },
+            { responseType: "text" }
+          );
+          rawText = String(contentRes.data || "");
+        }
+
+        const parsed = parseReadingsFromText(rawText);
         readings = readings.concat(parsed);
       }
 
