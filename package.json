@@ -13,6 +13,7 @@
     "firebase": "^13.4.0",
     "firebase-admin": "^14.5.1",
     "googleapis": "^190.0.0",
+    "jose": "5.9.6",
     "lucide-react": "^1.78.0",
     "next": "16.4.6",
     "react": "19.3.0",
