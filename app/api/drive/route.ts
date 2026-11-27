@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { google } from "googleapis";
-import { getAdminAuth, getAdminDb } from "@/lib/firebaseAdmin";
+import { verifyFirebaseToken, getFirestoreUserDoc } from "@/lib/firebaseAdmin";
 
 export const dynamic = "force-dynamic";
 
@@ -101,17 +101,16 @@ export async function GET(req: NextRequest) {
     }
 
     const token = authHeader.split("Bearer ")[1];
-    const decoded = await getAdminAuth().verifyIdToken(token);
-    const userDoc = await getAdminDb().collection("users").doc(decoded.uid).get();
+    const decoded = await verifyFirebaseToken(token);
+    const userData = await getFirestoreUserDoc(decoded.uid);
 
-    if (!userDoc.exists) {
+    if (!userData) {
       return NextResponse.json(
         { error: `Documento users/${decoded.uid} não encontrado no Firestore.` },
         { status: 404 }
       );
     }
 
-    const userData = userDoc.data() || {};
     const { searchParams } = new URL(req.url);
     const action = searchParams.get("action") || "stations";
 
@@ -128,7 +127,6 @@ export async function GET(req: NextRequest) {
         ""
       ).trim();
 
-      // Busca o nome da pasta de forma segura (não quebra se rootFolderId for raiz 0A...)
       let driveName = userData.driveLabel || userData.name || "Orbis";
       if (rootFolderId && !rootFolderId.startsWith("0A")) {
         try {
@@ -141,11 +139,10 @@ export async function GET(req: NextRequest) {
             driveName = rootMeta.data.name;
           }
         } catch {
-          // Ignora falha de metadado da pasta raiz e prossegue listando as subpastas
+          // Ignora falha de metadado da pasta raiz
         }
       }
 
-      // Se rootFolderId for raiz do Drive (começa com 0A) ou vazio, lista todas as pastas compartilhadas com a Service Account
       const query =
         !rootFolderId || rootFolderId.startsWith("0A")
           ? `mimeType = 'application/vnd.google-apps.folder' and trashed = false`
@@ -161,8 +158,6 @@ export async function GET(req: NextRequest) {
       });
 
       const allFolders = foldersRes.data.files || [];
-
-      // Quando busca na raiz compartilhada, filtra apenas pastas de topo (cujo pai não está na própria lista)
       const folderIds = new Set(allFolders.map((f) => f.id));
       const stations =
         !rootFolderId || rootFolderId.startsWith("0A")
@@ -233,7 +228,7 @@ export async function GET(req: NextRequest) {
     console.error("[DRIVE ROUTE ERROR]:", error?.message || error);
     return NextResponse.json(
       { error: error?.message || "Erro interno ao acessar o Google Drive." },
-      { status: error?.code === 404 ? 404 : error?.code === 403 ? 403 : 500 }
+      { status: 500 }
     );
   }
 }
