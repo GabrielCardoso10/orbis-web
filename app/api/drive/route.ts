@@ -32,11 +32,12 @@ function getDriveClient() {
   return google.drive({ version: "v3", auth });
 }
 
-function parseNumber(val?: string): number {
-  if (!val) return Number.NaN;
+function parseNumber(val?: string): number | null {
+  if (!val) return null;
   const cleaned = val.trim().replace(",", ".");
+  if (!cleaned || /^nan$/i.test(cleaned) || cleaned === "-") return null;
   const num = Number(cleaned);
-  return Number.isFinite(num) ? num : Number.NaN;
+  return Number.isFinite(num) ? num : null;
 }
 
 function parseReadingsFromText(raw: string) {
@@ -47,28 +48,50 @@ function parseReadingsFromText(raw: string) {
 
   if (lines.length === 0) return [];
 
-  const sep = lines[0].includes(";")
-    ? ";"
-    : lines[0].includes("\t")
-    ? "\t"
-    : ",";
-
-  const firstCols = lines[0].split(sep).map((c) => c.trim().toLowerCase());
-  const hasHeader = firstCols.some(
-    (c) =>
-      c.includes("data") ||
-      c.includes("hora") ||
-      c.includes("temp") ||
-      c.includes("time")
-  );
-
-  const dataLines = hasHeader ? lines.slice(1) : lines;
   const readings = [];
 
-  for (const line of dataLines) {
-    const cols = line.split(sep).map((c) => c.trim());
-    if (cols.length < 2) continue;
+  for (const line of lines) {
+    // Suporta linhas separadas por espaço/tab (ex: "16:52 27/November/2026 E26UFJ 37.3 56.3 ...") ou CSV (; ou ,)
+    const cols =
+      line.includes(";")
+        ? line.split(";").map((c) => c.trim())
+        : line.includes(",")
+        ? line.split(",").map((c) => c.trim())
+        : line.split(/\s+/).map((c) => c.trim());
 
+    if (cols.length < 4) continue;
+
+    // Ignora linha de cabeçalho textual
+    if (/^(hora|time|data|date)/i.test(cols[0])) continue;
+
+    // Formato Sonda Orbis: HH:MM DD/Month/YYYY ESTACAO val1 val2 ...
+    const isOrbisLog =
+      /^\d{1,2}:\d{2}(:\d{2})?$/.test(cols[0]) &&
+      /^\d{1,2}\/[A-Za-z0-9]+\/\d{4}$/.test(cols[1]);
+
+    if (isOrbisLog) {
+      const hasStationCode = /^[A-Za-z0-9_-]+$/.test(cols[2]) && Number.isNaN(Number(cols[2]));
+      const offset = hasStationCode ? 3 : 2;
+      const timestamp = `${cols[1]} ${cols[0]}`;
+
+      readings.push({
+        timestamp,
+        stationId: hasStationCode ? cols[2] : undefined,
+        temperatura: parseNumber(cols[offset]),
+        umidade: parseNumber(cols[offset + 1]),
+        pressao: parseNumber(cols[offset + 2]),
+        pluviometro: parseNumber(cols[offset + 3]),
+        qualidadeAr: parseNumber(cols[offset + 4]),
+        uv: parseNumber(cols[offset + 5]),
+        velocidadeVento: parseNumber(cols[offset + 6]),
+        bateria: parseNumber(cols[offset + 7]),
+        temperaturaSolo: parseNumber(cols[offset + 8]),
+        umidadeSolo: parseNumber(cols[offset + 9]),
+      });
+      continue;
+    }
+
+    // Fallback para CSV padrão (DD/MM/YYYY HH:MM val1 val2 ...)
     const isTwoDateCols =
       /^\d{2}\/\d{2}\/\d{4}$|^\d{4}-\d{2}-\d{2}$/.test(cols[0]) &&
       /^\d{2}:\d{2}/.test(cols[1]);
@@ -95,12 +118,16 @@ function parseReadingsFromText(raw: string) {
 
 export async function GET(req: NextRequest) {
   try {
+    const { searchParams } = new URL(req.url);
     const authHeader = req.headers.get("authorization");
-    if (!authHeader?.startsWith("Bearer ")) {
+    const token = authHeader?.startsWith("Bearer ")
+      ? authHeader.split("Bearer ")[1]
+      : searchParams.get("token");
+
+    if (!token) {
       return NextResponse.json({ error: "Token ausente." }, { status: 401 });
     }
 
-    const token = authHeader.split("Bearer ")[1];
     const decoded = await verifyFirebaseToken(token);
     const userData = await getFirestoreUserDoc(decoded.uid);
 
@@ -111,9 +138,7 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const { searchParams } = new URL(req.url);
     const action = searchParams.get("action") || "stations";
-
     const drive = getDriveClient();
 
     if (action === "stations") {
@@ -167,7 +192,6 @@ export async function GET(req: NextRequest) {
             )
           : allFolders;
 
-      // Fallback: se não houver subpastas dentro de rootFolderId, usa a própria pasta como estação única
       if (stations.length === 0 && rootFolderId && !rootFolderId.startsWith("0A")) {
         stations = [{ id: rootFolderId, name: rootName || driveName }];
       }
@@ -214,6 +238,7 @@ export async function GET(req: NextRequest) {
       const dataFiles = allFiles.filter(
         (f) =>
           /\.(csv|txt|log|dat)$/i.test(f.name || "") ||
+          f.mimeType === "text/plain" ||
           f.mimeType === "application/vnd.google-apps.spreadsheet"
       );
 
