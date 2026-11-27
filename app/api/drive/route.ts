@@ -2,14 +2,95 @@ import { NextRequest, NextResponse } from "next/server";
 import { google } from "googleapis";
 import { getAdminAuth, getAdminDb } from "@/lib/firebaseAdmin";
 
+export const dynamic = "force-dynamic";
+
+function formatPrivateKey(key?: string) {
+  if (!key) return undefined;
+  return key.replace(/^["']|["']$/g, "").replace(/\\n/g, "\n");
+}
+
 function getDriveClient() {
+  const email =
+    process.env.GOOGLE_CLIENT_EMAIL || process.env.FIREBASE_ADMIN_CLIENT_EMAIL;
+  const key = formatPrivateKey(
+    process.env.GOOGLE_PRIVATE_KEY || process.env.FIREBASE_ADMIN_PRIVATE_KEY
+  );
+
+  if (!email || !key) {
+    throw new Error(
+      `Credenciais do Google Drive ausentes (email=${!!email}, key=${!!key}).`
+    );
+  }
+
   const auth = new google.auth.JWT({
-    email: process.env.GOOGLE_CLIENT_EMAIL,
-    key: process.env.GOOGLE_PRIVATE_KEY?.replace(/\\n/g, "\n"),
+    email,
+    key,
     scopes: ["https://www.googleapis.com/auth/drive.readonly"],
   });
 
   return google.drive({ version: "v3", auth });
+}
+
+function parseNumber(val?: string): number {
+  if (!val) return Number.NaN;
+  const cleaned = val.trim().replace(",", ".");
+  const num = Number(cleaned);
+  return Number.isFinite(num) ? num : Number.NaN;
+}
+
+function parseReadingsFromText(raw: string) {
+  const lines = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  if (lines.length === 0) return [];
+
+  const sep = lines[0].includes(";")
+    ? ";"
+    : lines[0].includes("\t")
+    ? "\t"
+    : ",";
+
+  const firstCols = lines[0].split(sep).map((c) => c.trim().toLowerCase());
+  const hasHeader = firstCols.some(
+    (c) =>
+      c.includes("data") ||
+      c.includes("hora") ||
+      c.includes("temp") ||
+      c.includes("time")
+  );
+
+  const dataLines = hasHeader ? lines.slice(1) : lines;
+  const readings = [];
+
+  for (const line of dataLines) {
+    const cols = line.split(sep).map((c) => c.trim());
+    if (cols.length < 2) continue;
+
+    // Suporta formato com Data e Hora em 2 colunas separadas ou Timestamp único na 1ª coluna
+    const isTwoDateCols =
+      /^\d{2}\/\d{2}\/\d{4}$|^\d{4}-\d{2}-\d{2}$/.test(cols[0]) &&
+      /^\d{2}:\d{2}/.test(cols[1]);
+
+    const timestamp = isTwoDateCols ? `${cols[0]} ${cols[1]}` : cols[0];
+    const offset = isTwoDateCols ? 2 : 1;
+
+    readings.push({
+      timestamp,
+      temperatura: parseNumber(cols[offset]),
+      umidade: parseNumber(cols[offset + 1]),
+      pressao: parseNumber(cols[offset + 2]),
+      qualidadeAr: parseNumber(cols[offset + 3]),
+      pluviometro: parseNumber(cols[offset + 4]),
+      uv: parseNumber(cols[offset + 5]),
+      velocidadeVento: parseNumber(cols[offset + 6]),
+      temperaturaSolo: parseNumber(cols[offset + 7]),
+      umidadeSolo: parseNumber(cols[offset + 8]),
+    });
+  }
+
+  return readings;
 }
 
 export async function GET(req: NextRequest) {
@@ -24,7 +105,6 @@ export async function GET(req: NextRequest) {
     const userDoc = await getAdminDb().collection("users").doc(decoded.uid).get();
 
     if (!userDoc.exists) {
-      console.error(`[DRIVE 404] Documento users/${decoded.uid} não existe no Firestore.`);
       return NextResponse.json(
         { error: `Documento users/${decoded.uid} não encontrado no Firestore.` },
         { status: 404 }
@@ -35,73 +115,105 @@ export async function GET(req: NextRequest) {
     const { searchParams } = new URL(req.url);
     const action = searchParams.get("action") || "stations";
 
-    const overrideFolderId =
-      userData.role?.trim().toLowerCase() === "admin" ? searchParams.get("folderId") : null;
-    const rootFolderId = (overrideFolderId || userData.rootFolderId || "").trim();
-
-    if (!rootFolderId) {
-      return NextResponse.json(
-        { stations: [], driveName: userData.name || "Orbis", message: "Nenhuma pasta vinculada." },
-        { status: 200 }
-      );
-    }
-
     const drive = getDriveClient();
 
     if (action === "stations") {
-      try {
-        const rootMeta = await drive.files.get({
-          fileId: rootFolderId,
-          fields: "id, name",
-          supportsAllDrives: true,
-        });
+      const overrideFolderId =
+        userData.role?.trim().toLowerCase() === "admin"
+          ? searchParams.get("folderId")
+          : null;
+      const rootFolderId = (
+        overrideFolderId ||
+        userData.rootFolderId ||
+        ""
+      ).trim();
 
-        const foldersRes = await drive.files.list({
-          q: `'${rootFolderId}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
-          fields: "files(id, name)",
-          orderBy: "name",
-          pageSize: 100,
-          supportsAllDrives: true,
-          includeItemsFromAllDrives: true,
-        });
-
+      if (!rootFolderId) {
         return NextResponse.json({
-          driveName: rootMeta.data.name || userData.name || "Orbis",
-          stations: foldersRes.data.files || [],
+          driveName: userData.driveLabel || userData.name || "Orbis",
+          stations: [],
         });
-      } catch (driveErr: any) {
-        console.error(
-          `[DRIVE API ERROR] rootFolderId="${rootFolderId}" \vert{} status=${driveErr?.code} | msg=${driveErr?.message}` ); return NextResponse.json( { stations: [], driveName: userData.name || "Orbis", error: `Pasta "${rootFolderId}" não acessível no Drive (${driveErr?.message}).`, }, { status: 200 } ); } }  if (action === "files") { const stationId = searchParams.get("stationId"); if (!stationId) { return NextResponse.json({ error: "stationId é obrigatório." }, { status: 400 }); }  const filesRes = await drive.files.list({ q: `'${stationId}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed = false`,
-        fields: "files(id, name, modifiedTime, size)",
+      }
+
+      const rootMeta = await drive.files.get({
+        fileId: rootFolderId,
+        fields: "id, name",
+        supportsAllDrives: true,
+      });
+
+      const foldersRes = await drive.files.list({
+        q: `'${rootFolderId}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
+        fields: "files(id, name)",
+        orderBy: "name",
+        pageSize: 100,
+        supportsAllDrives: true,
+        includeItemsFromAllDrives: true,
+      });
+
+      return NextResponse.json({
+        driveName:
+          userData.driveLabel || rootMeta.data.name || userData.name || "Orbis",
+        stations: foldersRes.data.files || [],
+      });
+    }
+
+    if (action === "content") {
+      const folderId = (searchParams.get("folderId") || "").trim();
+      if (!folderId) {
+        return NextResponse.json(
+          { error: "folderId é obrigatório." },
+          { status: 400 }
+        );
+      }
+
+      const filesRes = await drive.files.list({
+        q: `'${folderId}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed = false`,
+        fields: "files(id, name, mimeType, webViewLink, modifiedTime)",
         orderBy: "modifiedTime desc",
         pageSize: 50,
         supportsAllDrives: true,
         includeItemsFromAllDrives: true,
       });
 
-      return NextResponse.json({ files: filesRes.data.files || [] });
-    }
+      const allFiles = filesRes.data.files || [];
 
-    if (action === "read") {
-      const fileId = searchParams.get("fileId");
-      if (!fileId) {
-        return NextResponse.json({ error: "fileId é obrigatório." }, { status: 400 });
-      }
+      const pdfs = allFiles
+        .filter(
+          (f) =>
+            f.mimeType === "application/pdf" ||
+            f.name?.toLowerCase().endsWith(".pdf")
+        )
+        .map((f) => ({
+          id: f.id!,
+          name: f.name || "Relatório.pdf",
+          webViewLink:
+            f.webViewLink || `https://drive.google.com/file/d/${f.id}/view`,
+        }));
 
-      const fileRes = await drive.files.get(
-        { fileId, alt: "media", supportsAllDrives: true },
-        { responseType: "text" }
+      const dataFiles = allFiles.filter((f) =>
+        /\.(csv|txt|log|dat)$/i.test(f.name || "")
       );
 
-      return NextResponse.json({ content: String(fileRes.data || "") });
+      let readings: any[] = [];
+      for (const file of dataFiles.slice(0, 5)) {
+        if (!file.id) continue;
+        const contentRes = await drive.files.get(
+          { fileId: file.id, alt: "media", supportsAllDrives: true },
+          { responseType: "text" }
+        );
+        const parsed = parseReadingsFromText(String(contentRes.data || ""));
+        readings = readings.concat(parsed);
+      }
+
+      return NextResponse.json({ readings, pdfs });
     }
 
     return NextResponse.json({ error: "Ação inválida." }, { status: 400 });
   } catch (error: any) {
-    console.error("[DRIVE FATAL ERROR]:", error?.message || error);
+    console.error("[DRIVE ROUTE ERROR]:", error?.message || error);
     return NextResponse.json(
       { error: error?.message || "Erro interno ao acessar o Google Drive." },
-      { status: 500 }
+      { status: error?.code === 404 ? 404 : error?.code === 403 ? 403 : 500 }
     );
   }
 }
