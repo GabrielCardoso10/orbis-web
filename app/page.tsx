@@ -47,15 +47,15 @@ ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, Tooltip,
 
 interface StationReading {
   timestamp: string;
-  temperatura: number;
-  umidade: number;
-  pressao: number;
-  qualidadeAr: number;
-  pluviometro: number;
-  uv: number;
-  velocidadeVento: number;
-  temperaturaSolo: number;
-  umidadeSolo: number;
+  temperatura: number | null;
+  umidade: number | null;
+  pressao: number | null;
+  qualidadeAr: number | null;
+  pluviometro: number | null;
+  uv: number | null;
+  velocidadeVento: number | null;
+  temperaturaSolo: number | null;
+  umidadeSolo: number | null;
 }
 
 type SensorKey = keyof Omit<StationReading, 'timestamp'>;
@@ -117,6 +117,21 @@ const SOIL_KEYS = SENSOR_KEYS.filter((k) => SENSORS[k].group === 'soil');
 
 const REFRESH_INTERVAL_MS = 5 * 60 * 1000;
 
+const MONTH_NAMES: Record<string, string> = {
+  january: '01', jan: '01', janeiro: '01',
+  february: '02', feb: '02', fevereiro: '02', fev: '02',
+  march: '03', mar: '03', marco: '03', 'março': '03',
+  april: '04', apr: '04', abril: '04', abr: '04',
+  may: '05', maio: '05', mai: '05',
+  june: '06', jun: '06', junho: '06',
+  july: '07', jul: '07', julho: '07',
+  august: '08', aug: '08', agosto: '08', ago: '08',
+  september: '09', sep: '09', sept: '09', setembro: '09', set: '09',
+  october: '10', oct: '10', outubro: '10', out: '10',
+  november: '11', nov: '11', novembro: '11',
+  december: '12', dec: '12', dezembro: '12', dez: '12',
+};
+
 /* Classes reutilizáveis */
 const FOCUS = 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4FC3F7]';
 const INPUT = `p-3 rounded-xl bg-[#121212] border border-gray-700 text-white placeholder:text-gray-500 ${FOCUS}`;
@@ -145,10 +160,44 @@ async function safeJson(res: Response) {
   }
 }
 
-/** Aceita "dd/mm/aaaa hh:mm[:ss]" e "aaaa-mm-dd hh:mm[:ss]". Retorna null se inválido. */
+/**
+ * Aceita:
+ * - "dd/mm/aaaa hh:mm[:ss]"
+ * - "dd/Month/aaaa hh:mm[:ss]" (ex: "27/November/2026 16:52")
+ * - "hh:mm[:ss] dd/Month/aaaa" (ex: "16:52 27/November/2026")
+ * - "aaaa-mm-dd hh:mm[:ss]"
+ */
 function parseTimestamp(ts: string): Date | null {
-  const m = ts.match(/^(\d{2})\/(\d{2})\/(\d{4})(?:[ T](\d{2}:\d{2}(?::\d{2})?))?/);
-  const d = m ? new Date(`${m[3]}-${m[2]}-${m[1]}T${m[4] ?? '00:00:00'}`) : new Date(ts.replace(' ', 'T'));
+  if (!ts) return null;
+  const clean = ts.trim();
+
+  // Caso 1: dd/mm/aaaa hh:mm[:ss] ou dd/Month/aaaa hh:mm[:ss]
+  const dmy = clean.match(/^(\d{1,2})\/([A-Za-zÀ-ÿ0-9]+)\/(\d{4})(?:[ T](\d{1,2}:\d{2}(?::\d{2})?))?/);
+  if (dmy) {
+    const day = dmy[1].padStart(2, '0');
+    const rawMonth = dmy[2].toLowerCase();
+    const month = /^\d+$/.test(rawMonth) ? rawMonth.padStart(2, '0') : MONTH_NAMES[rawMonth];
+    if (!month) return null;
+    const time = dmy[4] ? (dmy[4].length === 4 ? `0${dmy[4]}:00` : dmy[4].length === 5 ? `${dmy[4]}:00` : dmy[4]) : '00:00:00';
+    const d = new Date(`${dmy[3]}-${month}-${day}T${time}`);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+
+  // Caso 2: hh:mm[:ss] dd/Month/aaaa
+  const hmdmy = clean.match(/^(\d{1,2}:\d{2}(?::\d{2})?)\s+(\d{1,2})\/([A-Za-zÀ-ÿ0-9]+)\/(\d{4})/);
+  if (hmdmy) {
+    const day = hmdmy[2].padStart(2, '0');
+    const rawMonth = hmdmy[3].toLowerCase();
+    const month = /^\d+$/.test(rawMonth) ? rawMonth.padStart(2, '0') : MONTH_NAMES[rawMonth];
+    if (!month) return null;
+    const rawTime = hmdmy[1];
+    const time = rawTime.length === 4 ? `0${rawTime}:00` : rawTime.length === 5 ? `${rawTime}:00` : rawTime;
+    const d = new Date(`${hmdmy[4]}-${month}-${day}T${time}`);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+
+  // Caso 3: ISO
+  const d = new Date(clean.replace(' ', 'T'));
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
@@ -242,8 +291,8 @@ function useStationData(user: User | null) {
       setDriveName(data.driveName || 'Orbis');
       setStations(list);
 
-      if (list.length) {
-        setSelectedStation((prev) => (list.some((s) => s.id === prev) ? prev : list[0].id));
+      if (list.length > 0) {
+        setSelectedStation((prev) => (prev && list.some((s) => s.id === prev) ? prev : list[0].id));
       } else {
         setSelectedStation('');
         setReadings([]);
@@ -266,16 +315,14 @@ function useStationData(user: User | null) {
 
   useEffect(() => {
     if (!selectedStation) return;
-    const t = setInterval(() => {
-      if (document.visibilityState === 'visible') loadContent(selectedStation);
-    }, REFRESH_INTERVAL_MS);
-    return () => clearInterval(t);
+    const timer = setInterval(() => loadContent(selectedStation), REFRESH_INTERVAL_MS);
+    return () => clearInterval(timer);
   }, [selectedStation, loadContent]);
 
   const refresh = useCallback(() => {
-    if (selectedStation) return loadContent(selectedStation);
-    return loadStations();
-  }, [loadContent, loadStations, selectedStation]);
+    if (selectedStation) loadContent(selectedStation);
+    else loadStations();
+  }, [selectedStation, loadContent, loadStations]);
 
   return {
     driveName,
@@ -299,117 +346,87 @@ function useStationData(user: User | null) {
 function LoginScreen() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState('');
 
-  async function handleLogin(e: React.FormEvent) {
+  async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    setError('');
     setSubmitting(true);
+    setError('');
     try {
       await signInWithEmailAndPassword(auth, email.trim(), password);
-    } catch (err: any) {
-      const code: string = err?.code ?? '';
-      if (code === 'auth/too-many-requests') setError('Muitas tentativas. Aguarde alguns minutos e tente de novo.');
-      else if (code === 'auth/network-request-failed') setError('Sem conexão. Verifique sua internet.');
-      else setError('E-mail ou senha inválidos.');
+    } catch {
+      setError('E-mail ou senha inválidos. Verifique suas credenciais.');
     } finally {
       setSubmitting(false);
     }
   }
 
   return (
-    <div className="min-h-screen bg-[#0D253F] text-white flex items-center justify-center p-6">
-      <form onSubmit={handleLogin} className="w-full max-w-sm bg-[#1E1E1E] p-8 rounded-2xl shadow-xl space-y-5">
-        <div className="text-center">
-          <h1 className="text-3xl font-bold tracking-widest text-[#4FC3F7]">ORBIS</h1>
-          <p className="text-xs text-gray-400 mt-1">Monitoramento ambiental e telemetria</p>
+    <div className="min-h-screen flex items-center justify-center bg-[#121212] p-4">
+      <form
+        onSubmit={handleSubmit}
+        className="w-full max-w-md bg-[#1E1E1E] border border-gray-800 rounded-2xl p-8 shadow-2xl space-y-6"
+      >
+        <div className="flex flex-col items-center text-center gap-2">
+          <div className="w-12 h-12 rounded-2xl bg-[#01B4E4]/15 border border-[#01B4E4]/30 flex items-center justify-center">
+            <Sprout className="w-6 h-6 text-[#4FC3F7]" />
+          </div>
+          <h1 className="text-2xl font-bold text-white tracking-tight">Orbis Agrometeorologia</h1>
+          <p className="text-sm text-gray-400">Acesse o painel de monitoramento das estações</p>
         </div>
 
         {error && (
-          <p role="alert" className="text-red-400 text-sm text-center">
+          <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-sm text-red-300">
             {error}
-          </p>
+          </div>
         )}
 
-        <div>
-          <label htmlFor="email" className="text-xs text-gray-400">
-            E-mail de acesso
-          </label>
-          <input
-            id="email"
-            type="email"
-            required
-            autoComplete="username"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            className={`w-full mt-1 ${INPUT}`}
-            placeholder="seu@email.com"
-          />
-        </div>
+        <div className="space-y-4">
+          <div>
+            <label htmlFor="login-email" className="block text-xs font-medium text-gray-400 mb-1.5">
+              E-mail
+            </label>
+            <input
+              id="login-email"
+              type="email"
+              required
+              autoComplete="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="seu@email.com"
+              className={`w-full ${INPUT}`}
+            />
+          </div>
 
-        <div>
-          <label htmlFor="password" className="text-xs text-gray-400">
-            Senha
-          </label>
-          <input
-            id="password"
-            type="password"
-            required
-            autoComplete="current-password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            className={`w-full mt-1 ${INPUT}`}
-            placeholder="••••••••"
-          />
+          <div>
+            <label htmlFor="login-password" className="block text-xs font-medium text-gray-400 mb-1.5">
+              Senha
+            </label>
+            <input
+              id="login-password"
+              type="password"
+              required
+              autoComplete="current-password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="••••••••"
+              className={`w-full ${INPUT}`}
+            />
+          </div>
         </div>
 
         <button type="submit" disabled={submitting} className={`w-full py-3 ${BTN_PRIMARY}`}>
           {submitting ? 'Entrando...' : 'Entrar'}
         </button>
-
-        <p className="text-[11px] text-center text-gray-400">Sua sessão permanece conectada neste dispositivo.</p>
       </form>
     </div>
   );
 }
 
 /* -------------------------------------------------------------------------- */
-/*  Painel                                                                    */
+/*  Dashboard principal                                                       */
 /* -------------------------------------------------------------------------- */
-
-function SensorCard({
-  sensorKey,
-  latest,
-  selected,
-  onSelect,
-}: {
-  sensorKey: SensorKey;
-  latest: ParsedReading | null;
-  selected: boolean;
-  onSelect: (k: SensorKey) => void;
-}) {
-  const meta = SENSORS[sensorKey];
-  const Icon = meta.icon;
-  return (
-    <button
-      type="button"
-      aria-pressed={selected}
-      onClick={() => onSelect(sensorKey)}
-      className={`p-4 rounded-2xl text-left border-2 transition ${FOCUS} ${
-        selected ? 'border-[#4FC3F7] bg-[#4FC3F7]/15' : 'border-transparent bg-[#1E1E1E] hover:bg-[#262626]'
-      }`}
-    >
-      <Icon size={20} className={selected ? 'text-[#4FC3F7]' : 'text-gray-400'} aria-hidden />
-      <div className="text-xl font-bold mt-2">{latest ? formatValue(latest[sensorKey], meta) : '--'}</div>
-      <div className="text-xs text-gray-400">{meta.label}</div>
-    </button>
-  );
-}
-
-function SectionTitle({ children }: { children: React.ReactNode }) {
-  return <h2 className="text-base font-semibold border-l-4 border-[#4FC3F7] pl-3 mb-3">{children}</h2>;
-}
 
 function Dashboard({ data }: { data: ReturnType<typeof useStationData> }) {
   const { stations, selectedStation, setSelectedStation, readings, pdfs, loading, error, lastUpdate, refresh } = data;
@@ -438,41 +455,50 @@ function Dashboard({ data }: { data: ReturnType<typeof useStationData> }) {
   const latest = filtered.length ? filtered[filtered.length - 1] : null;
 
   const values = useMemo(
-    () => filtered.map((r) => r[selectedSensor]).filter((v) => Number.isFinite(v)),
+    () => filtered.map((r) => r[selectedSensor]).filter((v): v is number => v != null && Number.isFinite(v)),
     [filtered, selectedSensor]
   );
 
   const stats = useMemo(() => {
-    if (!values.length) return null;
-    const min = values.reduce((a, b) => (b < a ? b : a), values[0]);
-    const max = values.reduce((a, b) => (b > a ? b : a), values[0]);
-    const avg = values.reduce((a, b) => a + b, 0) / values.length;
-    return { min, max, avg };
+    if (!values.length) return { min: null, max: null, avg: null };
+    let min = values[0];
+    let max = values[0];
+    let sum = 0;
+    for (const v of values) {
+      if (v < min) min = v;
+      if (v > max) max = v;
+      sum += v;
+    }
+    return { min, max, avg: sum / values.length };
   }, [values]);
 
   const chartData = useMemo(() => {
     const labels = filtered.map((r) =>
-      filterMode === 'day'
-        ? r.date.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })
-        : r.date.toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+      r.date.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })
     );
+    const points = filtered.map((r) => {
+      const val = r[selectedSensor];
+      return val != null && Number.isFinite(val) ? val : null;
+    });
+
     return {
       labels,
       datasets: [
         {
           label: `${meta.label}${meta.unit ? ` (${meta.unit})` : ''}`,
-          data: filtered.map((r) => r[selectedSensor]),
-          borderColor: '#4FC3F7',
-          backgroundColor: 'rgba(79, 195, 247, 0.15)',
+          data: points,
+          borderColor: '#01B4E4',
+          backgroundColor: 'rgba(1, 180, 228, 0.14)',
+          borderWidth: 2,
+          pointRadius: points.length > 80 ? 0 : 2.5,
+          pointHoverRadius: 5,
+          tension: 0.3,
           fill: true,
-          tension: 0.35,
-          pointRadius: filtered.length > 120 ? 0 : 2,
-          pointHoverRadius: 4,
           spanGaps: true,
         },
       ],
     };
-  }, [filtered, filterMode, meta, selectedSensor]);
+  }, [filtered, selectedSensor, meta]);
 
   const chartOptions = useMemo<ChartOptions<'line'>>(
     () => ({
@@ -482,264 +508,324 @@ function Dashboard({ data }: { data: ReturnType<typeof useStationData> }) {
       plugins: {
         legend: { display: false },
         tooltip: {
-          callbacks: { label: (ctx) => ` ${formatValue(ctx.parsed.y, meta)}` },
+          backgroundColor: '#1E1E1E',
+          borderColor: '#374151',
+          borderWidth: 1,
+          titleColor: '#9CA3AF',
+          bodyColor: '#F9FAFB',
+          callbacks: {
+            title: (items) => {
+              const idx = items[0]?.dataIndex ?? 0;
+              const item = filtered[idx];
+              return item ? item.date.toLocaleString('pt-BR') : '';
+            },
+            label: (ctx) => `${meta.label}: ${formatValue(ctx.parsed.y, meta)}`,
+          },
         },
       },
       scales: {
-        x: { grid: { display: false }, ticks: { color: '#9CA3AF', maxTicksLimit: 8, maxRotation: 0 } },
-        y: { grid: { color: 'rgba(255,255,255,0.06)' }, ticks: { color: '#9CA3AF' } },
+        x: {
+          grid: { color: 'rgba(255,255,255,0.05)' },
+          ticks: { color: '#9CA3AF', maxTicksLimit: 10 },
+        },
+        y: {
+          grid: { color: 'rgba(255,255,255,0.05)' },
+          ticks: { color: '#9CA3AF' },
+        },
       },
     }),
-    [meta]
+    [filtered, meta]
   );
 
-  const periodLabel = filterMode === 'day' ? selectedDate.split('-').reverse().join('/') : 'últimas 24h';
-
   return (
-    <main className="max-w-5xl mx-auto p-4 md:p-6">
-      <div className="flex flex-wrap items-center justify-center gap-3 mb-2">
-        <select
-          aria-label="Estação"
-          value={selectedStation}
-          onChange={(e) => setSelectedStation(e.target.value)}
-          disabled={!stations.length}
-          className={`p-2.5 rounded-xl bg-[#1E1E1E] border border-gray-700 text-sm ${FOCUS}`}
-        >
-          {stations.length === 0 && <option value="">Nenhuma estação</option>}
-          {stations.map((st) => (
-            <option key={st.id} value={st.id}>
-              {st.name}
-            </option>
-          ))}
-        </select>
+    <div className="space-y-6">
+      {/* Barra de controles */}
+      <div className="bg-[#1E1E1E] border border-gray-800 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center gap-3">
+          <div>
+            <label htmlFor="station-select" className="block text-[11px] uppercase tracking-wider text-gray-400 mb-1">
+              Estação
+            </label>
+            <select
+              id="station-select"
+              value={selectedStation}
+              onChange={(e) => setSelectedStation(e.target.value)}
+              disabled={stations.length === 0}
+              className="px-3 py-2 rounded-xl bg-[#121212] border border-gray-700 text-sm text-white min-w-[200px]"
+            >
+              {stations.length === 0 && <option value="">Nenhuma estação disponível</option>}
+              {stations.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+          </div>
 
-        <button
-          type="button"
-          aria-pressed={filterMode === '24h'}
-          onClick={() => setSelectedDate('')}
-          className={`px-4 py-2 rounded-xl text-sm ${FOCUS} ${
-            filterMode === '24h' ? 'bg-[#4FC3F7] text-black font-semibold' : 'bg-[#1E1E1E] hover:bg-[#262626]'
-          }`}
-        >
-          Últimas 24h
-        </button>
+          <div>
+            <label htmlFor="date-filter" className="block text-[11px] uppercase tracking-wider text-gray-400 mb-1">
+              Período
+            </label>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setSelectedDate('')}
+                className={`px-3 py-2 rounded-xl text-sm border transition ${
+                  filterMode === '24h'
+                    ? 'bg-[#01B4E4]/15 border-[#01B4E4] text-[#4FC3F7] font-medium'
+                    : 'bg-[#121212] border-gray-700 text-gray-300 hover:border-gray-600'
+                }`}
+              >
+                Últimas 24h
+              </button>
+              <input
+                id="date-filter"
+                type="date"
+                value={selectedDate}
+                onChange={(e) => setSelectedDate(e.target.value)}
+                className="px-3 py-2 rounded-xl bg-[#121212] border border-gray-700 text-sm text-white"
+              />
+            </div>
+          </div>
+        </div>
 
-        <input
-          type="date"
-          aria-label="Escolher dia"
-          value={selectedDate}
-          max={toDateKey(new Date())}
-          onChange={(e) => setSelectedDate(e.target.value)}
-          className={`p-2 rounded-xl border text-sm ${FOCUS} ${
-            filterMode === 'day' ? 'bg-[#4FC3F7]/15 border-[#4FC3F7]' : 'bg-[#1E1E1E] border-gray-700'
-          }`}
-        />
-
-        <button
-          type="button"
-          onClick={refresh}
-          disabled={loading}
-          className={`p-2.5 rounded-xl bg-[#1E1E1E] hover:bg-white/10 disabled:opacity-50 ${FOCUS}`}
-          title="Atualizar dados"
-          aria-label="Atualizar dados"
-        >
-          <RefreshCw size={16} className={loading ? 'animate-spin' : ''} />
-        </button>
-      </div>
-
-      <p className="text-center text-xs text-gray-400 mb-6" aria-live="polite">
-        {lastUpdate ? `Atualizado às ${lastUpdate.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}` : ' '}
-        {latest && ` · Última leitura: ${latest.date.toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}`}
-      </p>
-
-      {error && (
-        <div role="alert" className="mb-6 p-4 rounded-2xl bg-red-500/10 border border-red-500/30 text-sm text-red-300 flex items-center justify-between gap-3">
-          <span>{error}</span>
-          <button type="button" onClick={refresh} className={`px-3 py-1.5 rounded-lg bg-red-500/20 hover:bg-red-500/30 ${FOCUS}`}>
-            Tentar de novo
+        <div className="flex items-center gap-3">
+          {lastUpdate && (
+            <span className="text-xs text-gray-400">
+              Atualizado às {lastUpdate.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={refresh}
+            disabled={loading}
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-[#121212] hover:bg-gray-800 border border-gray-700 text-sm text-gray-200 disabled:opacity-50 transition"
+          >
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin text-[#4FC3F7]' : ''}`} />
+            Atualizar
           </button>
         </div>
+      </div>
+
+      {error && (
+        <div className="p-4 rounded-2xl bg-red-500/10 border border-red-500/30 text-sm text-red-300">{error}</div>
       )}
 
+      {/* Cards de sensores — Atmosfera */}
+      <div>
+        <h2 className="text-xs font-semibold uppercase tracking-wider text-gray-400 mb-3">
+          Atmosfera & Superfície
+        </h2>
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-3">
+          {AIR_KEYS.map((key) => {
+            const item = SENSORS[key];
+            const Icon = item.icon;
+            const active = selectedSensor === key;
+            const val = latest ? latest[key] : null;
+            return (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setSelectedSensor(key)}
+                className={`p-3.5 rounded-2xl border text-left transition ${
+                  active
+                    ? 'bg-[#01B4E4]/15 border-[#01B4E4] shadow-lg shadow-[#01B4E4]/10'
+                    : 'bg-[#1E1E1E] border-gray-800 hover:border-gray-700'
+                }`}
+              >
+                <div className="flex items-center justify-between text-gray-400 mb-2">
+                  <span className="text-xs font-medium truncate">{item.label}</span>
+                  <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-[#4FC3F7]' : 'text-gray-500'}`} />
+                </div>
+                <div className="text-lg font-bold text-white tabular-nums">
+                  {formatValue(val, item)}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Cards de sensores — Solo */}
+      <div>
+        <h2 className="text-xs font-semibold uppercase tracking-wider text-gray-400 mb-3">Solo</h2>
+        <div className="grid grid-cols-2 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          {SOIL_KEYS.map((key) => {
+            const item = SENSORS[key];
+            const Icon = item.icon;
+            const active = selectedSensor === key;
+            const val = latest ? latest[key] : null;
+            return (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setSelectedSensor(key)}
+                className={`p-3.5 rounded-2xl border text-left transition ${
+                  active
+                    ? 'bg-[#01B4E4]/15 border-[#01B4E4] shadow-lg shadow-[#01B4E4]/10'
+                    : 'bg-[#1E1E1E] border-gray-800 hover:border-gray-700'
+                }`}
+              >
+                <div className="flex items-center justify-between text-gray-400 mb-2">
+                  <span className="text-xs font-medium truncate">{item.label}</span>
+                  <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-[#4FC3F7]' : 'text-gray-500'}`} />
+                </div>
+                <div className="text-lg font-bold text-white tabular-nums">
+                  {formatValue(val, item)}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Gráfico principal + estatísticas */}
+      <div className="bg-[#1E1E1E] border border-gray-800 rounded-2xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h3 className="text-base font-semibold text-white">
+              Série Temporal — {meta.label}
+            </h3>
+            <p className="text-xs text-gray-400">
+              {filtered.length} leituras registradas no período selecionado
+            </p>
+          </div>
+
+          <div className="flex items-center gap-4 text-xs">
+            <div className="px-3 py-1.5 rounded-xl bg-[#121212] border border-gray-800">
+              <span className="text-gray-400 mr-1.5">Mín:</span>
+              <span className="font-semibold text-white">{formatValue(stats.min, meta)}</span>
+            </div>
+            <div className="px-3 py-1.5 rounded-xl bg-[#121212] border border-gray-800">
+              <span className="text-gray-400 mr-1.5">Méd:</span>
+              <span className="font-semibold text-white">{formatValue(stats.avg, meta)}</span>
+            </div>
+            <div className="px-3 py-1.5 rounded-xl bg-[#121212] border border-gray-800">
+              <span className="text-gray-400 mr-1.5">Máx:</span>
+              <span className="font-semibold text-white">{formatValue(stats.max, meta)}</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="h-80 w-full">
+          {values.length > 0 ? (
+            <Line data={chartData} options={chartOptions} />
+          ) : (
+            <div className="h-full flex items-center justify-center text-sm text-gray-500 border border-dashed border-gray-800 rounded-xl">
+              {loading
+                ? 'Carregando leituras da estação...'
+                : 'Nenhuma leitura válida disponível para este sensor no período.'}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Relatórios PDF */}
       {pdfs.length > 0 && (
-        <section className="mb-6 bg-[#1E1E1E] p-4 rounded-2xl">
-          <h3 className="text-sm font-semibold text-[#4FC3F7] mb-3 flex items-center gap-2">
-            <FileText size={16} aria-hidden /> Relatórios em PDF nesta pasta
+        <div className="bg-[#1E1E1E] border border-gray-800 rounded-2xl p-5 space-y-3">
+          <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+            <FileText className="w-4 h-4 text-[#4FC3F7]" />
+            Relatórios & Boletins ({pdfs.length})
           </h3>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
             {pdfs.map((pdf) => (
               <a
                 key={pdf.id}
                 href={pdf.webViewLink}
                 target="_blank"
-                rel="noreferrer"
-                className={`p-3 rounded-xl bg-[#121212] hover:bg-white/5 text-sm flex items-center justify-between ${FOCUS}`}
+                rel="noopener noreferrer"
+                className="flex items-center gap-3 p-3 rounded-xl bg-[#121212] hover:bg-gray-800/80 border border-gray-800 hover:border-gray-700 transition"
               >
-                <span className="truncate">{pdf.name}</span>
-                <span className="text-xs text-[#4FC3F7] ml-2 shrink-0">Abrir</span>
+                <FileText className="w-5 h-5 text-red-400 shrink-0" />
+                <span className="text-sm text-gray-200 truncate">{pdf.name}</span>
               </a>
             ))}
           </div>
-        </section>
-      )}
-
-      <SectionTitle>Ar, chuva e luz</SectionTitle>
-      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3 mb-6">
-        {AIR_KEYS.map((key) => (
-          <SensorCard key={key} sensorKey={key} latest={latest} selected={selectedSensor === key} onSelect={setSelectedSensor} />
-        ))}
-      </div>
-
-      <SectionTitle>Solo</SectionTitle>
-      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3 mb-8">
-        {SOIL_KEYS.map((key) => (
-          <SensorCard key={key} sensorKey={key} latest={latest} selected={selectedSensor === key} onSelect={setSelectedSensor} />
-        ))}
-      </div>
-
-      <section className="bg-[#1E1E1E] p-5 rounded-2xl mb-6">
-        <h3 className="text-sm font-semibold text-gray-400 mb-3">
-          Histórico de {meta.label} · {periodLabel}
-        </h3>
-        <div className="h-64">
-          {filtered.length > 0 ? (
-            <Line data={chartData} options={chartOptions} />
-          ) : (
-            <div className="h-full flex items-center justify-center text-sm text-gray-400 text-center">
-              {loading
-                ? 'Carregando leituras...'
-                : filterMode === 'day'
-                ? 'Não há leituras neste dia. Escolha outra data ou volte para as últimas 24h.'
-                : 'Ainda não há leituras para esta estação.'}
-            </div>
-          )}
         </div>
-      </section>
-
-      {stats && (
-        <section className="bg-[#1E1E1E] rounded-2xl overflow-hidden">
-          <table className="w-full text-sm">
-            <caption className="sr-only">Estatísticas de {meta.label} no período</caption>
-            <thead className="bg-white/5 text-left">
-              <tr>
-                <th scope="col" className="p-3">Métrica</th>
-                <th scope="col" className="p-3">Valor no período</th>
-              </tr>
-            </thead>
-            <tbody>
-              {[
-                ['Mínima registrada', stats.min],
-                ['Média do período', stats.avg],
-                ['Máxima registrada', stats.max],
-              ].map(([label, value]) => (
-                <tr key={label as string} className="border-t border-white/5">
-                  <th scope="row" className="p-3 font-normal text-left">{label}</th>
-                  <td className="p-3 font-semibold">{formatValue(value as number, meta)}</td>
-                </tr>
-              ))}
-              <tr className="border-t border-white/5">
-                <th scope="row" className="p-3 font-normal text-left">Leituras no período</th>
-                <td className="p-3 font-semibold">{values.length}</td>
-              </tr>
-            </tbody>
-          </table>
-        </section>
       )}
-    </main>
+    </div>
   );
 }
 
 /* -------------------------------------------------------------------------- */
-/*  Admin                                                                     */
+/*  Painel Administrativo                                                     */
 /* -------------------------------------------------------------------------- */
 
-const EMPTY_FORM = { name: '', email: '', password: '', driveLabel: '', rootFolderId: '' };
-
-function AdminPanel({ user, onDriveUpdated }: { user: User; onDriveUpdated?: () => Promise<void> }) {
+function AdminPanel({ user, onUsersChanged }: { user: User; onUsersChanged: () => void }) {
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [folders, setFolders] = useState<DriveFolder[]>([]);
-  const [loadingUsers, setLoadingUsers] = useState(true);
-  const [msg, setMsg] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
-  const [form, setForm] = useState(EMPTY_FORM);
+  const [loading, setLoading] = useState(false);
+  const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const [name, setName] = useState('');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [driveLabel, setDriveLabel] = useState('');
+  const [rootFolderId, setRootFolderId] = useState('');
   const [saving, setSaving] = useState(false);
+
   const [editingUid, setEditingUid] = useState<string | null>(null);
-  const [draft, setDraft] = useState({ name: '', driveLabel: '', rootFolderId: '' });
+  const [editName, setEditName] = useState('');
+  const [editLabel, setEditLabel] = useState('');
+  const [editFolder, setEditFolder] = useState('');
+  const [editPassword, setEditPassword] = useState('');
 
-  const loadUsers = useCallback(async () => {
-    setLoadingUsers(true);
+  const fetchUsers = useCallback(async () => {
+    setLoading(true);
     try {
-      const [usersRes, foldersRes] = await Promise.all([
-        authFetch(user, '/api/admin/users'),
-        authFetch(user, '/api/admin/drive-folders').catch(() => null),
-      ]);
-
-      const usersData = await safeJson(usersRes);
-      if (!usersRes.ok) {
-        setMsg({ type: 'error', text: usersData.error || 'Não foi possível carregar os usuários.' });
-        setUsers([]);
-      } else {
-        const list = Array.isArray(usersData)
-          ? usersData
-          : Array.isArray(usersData.users)
-          ? usersData.users
-          : [];
-        setUsers(list);
-      }
-
-      if (foldersRes && foldersRes.ok) {
-        const foldersData = await safeJson(foldersRes);
-        const folderList = Array.isArray(foldersData)
-          ? foldersData
-          : Array.isArray(foldersData.folders)
-          ? foldersData.folders
-          : [];
-        setFolders(folderList);
-      }
-    } catch {
-      setMsg({ type: 'error', text: 'Não foi possível carregar os usuários.' });
-      setUsers([]);
+      const res = await authFetch(user, '/api/admin/users');
+      const data = await safeJson(res);
+      if (res.ok && Array.isArray(data.users)) setUsers(data.users);
     } finally {
-      setLoadingUsers(false);
+      setLoading(false);
+    }
+  }, [user]);
+
+  const fetchFolders = useCallback(async () => {
+    try {
+      const res = await authFetch(user, '/api/admin/drive-folders');
+      const data = await safeJson(res);
+      if (res.ok && Array.isArray(data.folders)) setFolders(data.folders);
+    } catch {
+      // Rota opcional
     }
   }, [user]);
 
   useEffect(() => {
-    loadUsers();
-  }, [loadUsers]);
+    fetchUsers();
+    fetchFolders();
+  }, [fetchUsers, fetchFolders]);
 
-  const setField = (k: keyof typeof EMPTY_FORM) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) =>
-    setForm((f) => ({ ...f, [k]: e.target.value }));
-
-  async function handleCreateUser(e: React.FormEvent) {
+  async function handleCreate(e: React.FormEvent) {
     e.preventDefault();
-    if (form.password.length < 6) {
-      setMsg({ type: 'error', text: 'A senha precisa ter pelo menos 6 caracteres.' });
-      return;
-    }
     setSaving(true);
-    setMsg(null);
+    setFeedback(null);
     try {
       const res = await authFetch(user, '/api/admin/users', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          ...form,
-          name: form.name.trim(),
-          email: form.email.trim(),
-          driveLabel: form.driveLabel.trim() || form.name.trim(),
-          rootFolderId: extractFolderId(form.rootFolderId),
+          name: name.trim(),
+          email: email.trim(),
+          password,
+          driveLabel: driveLabel.trim() || name.trim(),
+          rootFolderId: extractFolderId(rootFolderId),
+          role: 'client',
         }),
       });
       const data = await safeJson(res);
-      if (res.ok) {
-        setMsg({ type: 'ok', text: 'Usuário criado e Drive vinculado.' });
-        setForm(EMPTY_FORM);
-        loadUsers();
-      } else {
-        setMsg({ type: 'error', text: `Erro: ${data.error || 'falha ao criar o usuário'}` });
-      }
-    } catch {
-      setMsg({ type: 'error', text: 'Erro de conexão ao criar o usuário.' });
+      if (!res.ok) throw new Error(data.error || 'Erro ao criar cliente.');
+
+      setName('');
+      setEmail('');
+      setPassword('');
+      setDriveLabel('');
+      setRootFolderId('');
+      setFeedback({ type: 'ok', text: 'Cliente cadastrado com sucesso.' });
+      await fetchUsers();
+      onUsersChanged();
+    } catch (err: any) {
+      setFeedback({ type: 'err', text: err?.message || 'Falha ao cadastrar cliente.' });
     } finally {
       setSaving(false);
     }
@@ -747,298 +833,298 @@ function AdminPanel({ user, onDriveUpdated }: { user: User; onDriveUpdated?: () 
 
   function startEdit(u: AdminUser) {
     setEditingUid(u.uid);
-    setDraft({
-      name: u.name || '',
-      driveLabel: u.driveLabel || u.name || '',
-      rootFolderId: u.rootFolderId || '',
-    });
+    setEditName(u.name || '');
+    setEditLabel(u.driveLabel || '');
+    setEditFolder(u.rootFolderId || '');
+    setEditPassword('');
   }
 
-  async function saveEdit(u: AdminUser) {
-    const rootFolderId = extractFolderId(draft.rootFolderId);
-    if (!rootFolderId) {
-      setMsg({ type: 'error', text: 'Informe o ID ou selecione a pasta do Drive.' });
-      return;
-    }
+  async function saveEdit(uid: string) {
     setSaving(true);
-    setMsg(null);
+    setFeedback(null);
     try {
       const res = await authFetch(user, '/api/admin/users', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          uid: u.uid,
-          name: draft.name.trim() || u.name,
-          driveLabel: draft.driveLabel.trim() || draft.name.trim() || u.name,
-          rootFolderId,
+          uid,
+          name: editName.trim(),
+          driveLabel: editLabel.trim(),
+          rootFolderId: extractFolderId(editFolder),
+          ...(editPassword.trim().length >= 6 ? { password: editPassword.trim() } : {}),
         }),
       });
       const data = await safeJson(res);
-      if (!res.ok) throw new Error(data.error || 'Falha ao atualizar');
+      if (!res.ok) throw new Error(data.error || 'Erro ao atualizar cliente.');
 
-      setMsg({ type: 'ok', text: 'Drive atualizado com sucesso.' });
       setEditingUid(null);
-      await loadUsers();
-      if (u.uid === user.uid && onDriveUpdated) {
-        await onDriveUpdated();
-      }
+      setFeedback({ type: 'ok', text: 'Cliente atualizado.' });
+      await fetchUsers();
+      onUsersChanged();
     } catch (err: any) {
-      setMsg({ type: 'error', text: err.message || 'Não foi possível atualizar o Drive.' });
+      setFeedback({ type: 'err', text: err?.message || 'Erro ao salvar edição.' });
     } finally {
       setSaving(false);
     }
   }
 
-  async function handleDeleteUser(u: AdminUser) {
-    if (!confirm(`Excluir permanentemente o cliente "${u.name}" (${u.email})?`)) return;
-    setSaving(true);
-    setMsg(null);
+  async function handleDelete(u: AdminUser) {
+    if (!confirm(`Excluir o acesso de ${u.name || u.email}?`)) return;
+    setFeedback(null);
     try {
       const res = await authFetch(user, `/api/admin/users?uid=${encodeURIComponent(u.uid)}`, {
         method: 'DELETE',
       });
       const data = await safeJson(res);
-      if (!res.ok) throw new Error(data.error || 'Falha ao excluir cliente');
+      if (!res.ok) throw new Error(data.error || 'Erro ao excluir cliente.');
 
-      setMsg({ type: 'ok', text: `Cliente "${u.name}" excluído.` });
-      await loadUsers();
+      setFeedback({ type: 'ok', text: 'Cliente removido.' });
+      await fetchUsers();
+      onUsersChanged();
     } catch (err: any) {
-      setMsg({ type: 'error', text: err.message || 'Erro ao excluir cliente.' });
-    } finally {
-      setSaving(false);
+      setFeedback({ type: 'err', text: err?.message || 'Falha ao excluir.' });
     }
   }
 
-  const safeUsers = Array.isArray(users) ? users : [];
-
   return (
-    <main className="max-w-4xl mx-auto p-6 space-y-8">
-      {msg && (
-        <p
-          role={msg.type === 'error' ? 'alert' : 'status'}
-          className={`text-sm p-3 rounded-xl ${msg.type === 'ok' ? 'bg-emerald-500/10 text-emerald-400' : 'bg-red-500/10 text-red-300'}`}
+    <div className="space-y-6">
+      {feedback && (
+        <div
+          className={`p-3.5 rounded-xl border text-sm ${
+            feedback.type === 'ok'
+              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+              : 'bg-red-500/10 border-red-500/30 text-red-300'
+          }`}
         >
-          {msg.text}
-        </p>
+          {feedback.text}
+        </div>
       )}
 
-      <section className="bg-[#1E1E1E] p-6 rounded-2xl space-y-4">
-        <div className="flex items-center justify-between">
-          <h2 className="text-lg font-semibold flex items-center gap-2 text-[#4FC3F7]">
-            <UserPlus size={20} aria-hidden /> Criar conta e vincular Drive
-          </h2>
-          <button
-            type="button"
-            onClick={loadUsers}
-            className={`px-3 py-1.5 text-xs rounded-lg bg-white/10 hover:bg-white/20 flex items-center gap-1.5 ${FOCUS}`}
-          >
-            <RefreshCw size={12} className={loadingUsers ? 'animate-spin' : ''} /> Atualizar Pastas
-          </button>
-        </div>
+      {/* Formulário novo cliente */}
+      <form
+        onSubmit={handleCreate}
+        className="bg-[#1E1E1E] border border-gray-800 rounded-2xl p-6 space-y-4"
+      >
+        <h2 className="text-base font-semibold text-white flex items-center gap-2">
+          <UserPlus className="w-5 h-5 text-[#4FC3F7]" />
+          Cadastrar Novo Cliente
+        </h2>
 
-        <form onSubmit={handleCreateUser} className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <input required aria-label="Nome do cliente" placeholder="Nome do cliente" value={form.name} onChange={setField('name')} className={INPUT} />
-          <input required type="email" aria-label="E-mail de login" placeholder="E-mail de login" value={form.email} onChange={setField('email')} className={INPUT} />
-
+        <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          <input
+            type="text"
+            required
+            placeholder="Nome do cliente"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            className={INPUT}
+          />
+          <input
+            type="email"
+            required
+            placeholder="E-mail de acesso"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            className={INPUT}
+          />
           <div className="flex gap-2">
             <input
-              required
               type="text"
-              aria-label="Senha inicial"
-              autoComplete="off"
-              placeholder="Senha inicial (mín. 6 caracteres)"
-              value={form.password}
-              onChange={setField('password')}
-              className={`${INPUT} flex-1 min-w-0`}
+              required
+              minLength={6}
+              placeholder="Senha (mín. 6 caracteres)"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              className={`w-full ${INPUT}`}
             />
             <button
               type="button"
-              onClick={() => setForm((f) => ({ ...f, password: generatePassword() }))}
-              className={`px-3 rounded-xl bg-white/10 hover:bg-white/20 ${FOCUS}`}
-              title="Gerar senha"
-              aria-label="Gerar senha"
+              onClick={() => setPassword(generatePassword())}
+              title="Gerar senha aleatória"
+              className="px-3 rounded-xl bg-[#121212] hover:bg-gray-800 border border-gray-700 text-gray-300"
             >
-              <Dices size={18} />
+              <Dices className="w-4 h-4" />
             </button>
           </div>
-
-          <input required aria-label="Nome do Drive" placeholder="Nome do Drive (ex: Fazenda Santa Luzia)" value={form.driveLabel} onChange={setField('driveLabel')} className={INPUT} />
-
+          <input
+            type="text"
+            placeholder="Rótulo do painel (ex: Fazenda Santa Luzia)"
+            value={driveLabel}
+            onChange={(e) => setDriveLabel(e.target.value)}
+            className={INPUT}
+          />
+          <input
+            type="text"
+            required
+            placeholder="ID ou URL da pasta no Google Drive"
+            value={rootFolderId}
+            onChange={(e) => setRootFolderId(e.target.value)}
+            className={INPUT}
+          />
           {folders.length > 0 && (
             <select
-              aria-label="Selecionar pasta compartilhada do Drive"
-              value={folders.some((f) => f.id === form.rootFolderId) ? form.rootFolderId : ''}
+              value=""
               onChange={(e) => {
-                const folder = folders.find((f) => f.id === e.target.value);
-                setForm((prev) => ({
-                  ...prev,
-                  rootFolderId: e.target.value,
-                  driveLabel: prev.driveLabel || folder?.name || '',
-                }));
+                if (e.target.value) setRootFolderId(e.target.value);
               }}
-              className={`${INPUT} md:col-span-2`}
+              className={INPUT}
             >
-              <option value="">-- Escolher pasta detectada no Google Drive (ou cole o ID abaixo) --</option>
+              <option value="">Selecionar pasta compartilhada...</option>
               {folders.map((f) => (
                 <option key={f.id} value={f.id}>
-                  {f.name} ({f.id})
+                  {f.name}
                 </option>
               ))}
             </select>
           )}
+        </div>
 
-          <input
-            required
-            aria-label="Pasta raiz do Google Drive"
-            placeholder="ID ou link da pasta raiz do Google Drive"
-            value={form.rootFolderId}
-            onChange={setField('rootFolderId')}
-            className={`${INPUT} md:col-span-2`}
-          />
+        <button type="submit" disabled={saving} className={`px-5 py-2.5 text-sm ${BTN_PRIMARY}`}>
+          {saving ? 'Salvando...' : 'Criar Acesso'}
+        </button>
+      </form>
 
-          <button type="submit" disabled={saving} className={`md:col-span-2 py-3 ${BTN_PRIMARY}`}>
-            {saving ? 'Criando...' : 'Criar usuário e liberar Drive'}
-          </button>
-        </form>
-      </section>
+      {/* Lista de clientes */}
+      <div className="bg-[#1E1E1E] border border-gray-800 rounded-2xl p-6 space-y-4">
+        <div className="flex items-center justify-between">
+          <h2 className="text-base font-semibold text-white flex items-center gap-2">
+            <FolderKanban className="w-5 h-5 text-[#4FC3F7]" />
+            Usuários Cadastrados ({users.length})
+          </h2>
+          {loading && <span className="text-xs text-gray-400">Carregando...</span>}
+        </div>
 
-      <section className="bg-[#1E1E1E] p-6 rounded-2xl space-y-4">
-        <h2 className="text-lg font-semibold flex items-center gap-2 text-[#4FC3F7]">
-          <FolderKanban size={20} aria-hidden /> Usuários e Drives vinculados ({safeUsers.length})
-        </h2>
-
-        {loadingUsers && <p className="text-sm text-gray-400 animate-pulse">Carregando usuários...</p>}
-        {!loadingUsers && safeUsers.length === 0 && <p className="text-sm text-gray-400">Nenhum usuário cadastrado ainda.</p>}
-
-        <ul className="space-y-3">
-          {safeUsers.map((u) => {
-            const editing = editingUid === u.uid;
-            const matchedFolder = folders.find((f) => f.id === u.rootFolderId);
-
-            return (
-              <li key={u.uid} className="p-4 rounded-xl bg-[#121212] border border-gray-800 space-y-3">
-                <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <p className="font-semibold flex items-center gap-2">
-                      <span>{u.name}</span>
-                      <span className="text-xs text-gray-400 font-normal">({u.email})</span>
-                      {u.role?.trim().toLowerCase() === 'admin' && (
-                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-[#4FC3F7]/20 text-[#4FC3F7]">
-                          Admin
-                        </span>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-sm">
+            <thead>
+              <tr className="border-b border-gray-800 text-gray-400 text-xs uppercase">
+                <th className="py-3 px-2">Nome</th>
+                <th className="py-3 px-2">E-mail</th>
+                <th className="py-3 px-2">Painel</th>
+                <th className="py-3 px-2">Pasta Drive (ID)</th>
+                <th className="py-3 px-2 text-right">Ações</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-gray-800/70">
+              {users.map((u) => {
+                const isEditing = editingUid === u.uid;
+                return (
+                  <tr key={u.uid} className="hover:bg-white/[0.02]">
+                    <td className="py-3 px-2 text-white font-medium">
+                      {isEditing ? (
+                        <input
+                          value={editName}
+                          onChange={(e) => setEditName(e.target.value)}
+                          className="px-2 py-1 rounded bg-[#121212] border border-gray-700 text-white w-full"
+                        />
+                      ) : (
+                        <>
+                          {u.name}{' '}
+                          {u.role === 'admin' && (
+                            <span className="ml-1.5 px-2 py-0.5 text-[10px] rounded-full bg-[#01B4E4]/20 text-[#4FC3F7]">
+                              ADMIN
+                            </span>
+                          )}
+                        </>
                       )}
-                    </p>
-                    {!editing && (
-                      <p className="text-xs text-[#4FC3F7] mt-1 break-all">
-                        Drive: {u.driveLabel || matchedFolder?.name || 'Sem rótulo'} · ID: {u.rootFolderId || 'Não vinculado'}
-                      </p>
-                    )}
-                  </div>
-
-                  {!editing && (
-                    <div className="flex items-center gap-2 self-start md:self-auto">
-                      <button
-                        type="button"
-                        onClick={() => startEdit(u)}
-                        className={`px-3 py-1.5 text-xs rounded-lg bg-white/10 hover:bg-white/20 flex items-center gap-1.5 ${FOCUS}`}
-                      >
-                        <Pencil size={12} aria-hidden /> Trocar Drive
-                      </button>
-
-                      {u.role?.trim().toLowerCase() !== 'admin' && (
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteUser(u)}
-                          className={`px-3 py-1.5 text-xs rounded-lg bg-red-500/15 text-red-300 hover:bg-red-500/25 flex items-center gap-1.5 ${FOCUS}`}
-                        >
-                          <Trash2 size={12} aria-hidden /> Excluir
-                        </button>
+                    </td>
+                    <td className="py-3 px-2 text-gray-300">{u.email}</td>
+                    <td className="py-3 px-2 text-gray-300">
+                      {isEditing ? (
+                        <input
+                          value={editLabel}
+                          onChange={(e) => setEditLabel(e.target.value)}
+                          className="px-2 py-1 rounded bg-[#121212] border border-gray-700 text-white w-full"
+                        />
+                      ) : (
+                        u.driveLabel || '--'
                       )}
-                    </div>
-                  )}
-                </div>
-
-                {editing && (
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    <input
-                      aria-label="Nome do cliente"
-                      placeholder="Nome do cliente"
-                      value={draft.name}
-                      onChange={(e) => setDraft((d) => ({ ...d, name: e.target.value }))}
-                      className={INPUT}
-                    />
-                    <input
-                      aria-label="Nome do Drive"
-                      placeholder="Rótulo do Drive"
-                      value={draft.driveLabel}
-                      onChange={(e) => setDraft((d) => ({ ...d, driveLabel: e.target.value }))}
-                      className={INPUT}
-                    />
-                    {folders.length > 0 && (
-                      <select
-                        aria-label="Selecionar pasta do Drive"
-                        value={folders.some((f) => f.id === draft.rootFolderId) ? draft.rootFolderId : ''}
-                        onChange={(e) => {
-                          const folder = folders.find((f) => f.id === e.target.value);
-                          setDraft((d) => ({
-                            ...d,
-                            rootFolderId: e.target.value,
-                            driveLabel: folder?.name || d.driveLabel,
-                          }));
-                        }}
-                        className={`${INPUT} md:col-span-2`}
-                      >
-                        <option value="">-- Selecionar pasta detectada no Google Drive --</option>
-                        {folders.map((f) => (
-                          <option key={f.id} value={f.id}>
-                            {f.name} ({f.id})
-                          </option>
-                        ))}
-                      </select>
-                    )}
-                    <input
-                      aria-label="ID ou link da pasta raiz"
-                      placeholder="ID ou link da pasta raiz"
-                      value={draft.rootFolderId}
-                      onChange={(e) => setDraft((d) => ({ ...d, rootFolderId: e.target.value }))}
-                      className={`${INPUT} md:col-span-2`}
-                    />
-                    <div className="md:col-span-2 flex gap-2 justify-end">
-                      <button
-                        type="button"
-                        onClick={() => setEditingUid(null)}
-                        className={`px-3 py-1.5 text-xs rounded-lg bg-white/10 hover:bg-white/20 flex items-center gap-1.5 ${FOCUS}`}
-                      >
-                        <X size={12} aria-hidden /> Cancelar
-                      </button>
-                      <button
-                        type="button"
-                        disabled={saving}
-                        onClick={() => saveEdit(u)}
-                        className={`px-3 py-1.5 text-xs flex items-center gap-1.5 ${BTN_PRIMARY}`}
-                      >
-                        <Check size={12} aria-hidden /> Salvar
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </li>
-            );
-          })}
-        </ul>
-      </section>
-    </main>
+                    </td>
+                    <td className="py-3 px-2 font-mono text-xs text-gray-400">
+                      {isEditing ? (
+                        <div className="space-y-1">
+                          <input
+                            value={editFolder}
+                            onChange={(e) => setEditFolder(e.target.value)}
+                            placeholder="ID da pasta"
+                            className="px-2 py-1 rounded bg-[#121212] border border-gray-700 text-white w-full"
+                          />
+                          <input
+                            value={editPassword}
+                            onChange={(e) => setEditPassword(e.target.value)}
+                            placeholder="Nova senha (opcional)"
+                            className="px-2 py-1 rounded bg-[#121212] border border-gray-700 text-white w-full"
+                          />
+                        </div>
+                      ) : (
+                        u.rootFolderId || '--'
+                      )}
+                    </td>
+                    <td className="py-3 px-2 text-right">
+                      <div className="inline-flex items-center gap-1.5">
+                        {isEditing ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => saveEdit(u.uid)}
+                              disabled={saving}
+                              className="p-1.5 rounded-lg bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30"
+                              title="Salvar"
+                            >
+                              <Check className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingUid(null)}
+                              className="p-1.5 rounded-lg bg-gray-700/50 text-gray-300 hover:bg-gray-700"
+                              title="Cancelar"
+                            >
+                              <X className="w-4 h-4" />
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => startEdit(u)}
+                              className="p-1.5 rounded-lg hover:bg-gray-800 text-gray-400 hover:text-white"
+                              title="Editar"
+                            >
+                              <Pencil className="w-4 h-4" />
+                            </button>
+                            {u.uid !== user.uid && (
+                              <button
+                                type="button"
+                                onClick={() => handleDelete(u)}
+                                className="p-1.5 rounded-lg hover:bg-red-500/20 text-gray-400 hover:text-red-300"
+                                title="Excluir"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
   );
 }
 
 /* -------------------------------------------------------------------------- */
-/*  App                                                                       */
+/*  Aplicação raiz                                                            */
 /* -------------------------------------------------------------------------- */
 
-export default function OrbisApp() {
+export default function HomePage() {
   const [user, setUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
-  const [authLoading, setAuthLoading] = useState(true);
+  const [authReady, setAuthReady] = useState(false);
   const [tab, setTab] = useState<'dashboard' | 'admin'>('dashboard');
 
   useEffect(() => {
@@ -1047,82 +1133,100 @@ export default function OrbisApp() {
       if (firebaseUser) {
         try {
           const snap = await getDoc(doc(db, 'users', firebaseUser.uid));
-          setProfile(snap.exists() ? (snap.data() as UserProfile) : null);
+          setProfile(snap.exists() ? (snap.data() as UserProfile) : {});
         } catch {
-          setProfile(null);
+          setProfile({});
         }
       } else {
         setProfile(null);
         setTab('dashboard');
       }
-      setAuthLoading(false);
+      setAuthReady(true);
     });
     return () => unsub();
   }, []);
 
-  const data = useStationData(user);
-  const isAdmin = profile?.role?.trim().toLowerCase() === 'admin';
+  const stationData = useStationData(user);
 
-  if (authLoading) {
+  if (!authReady) {
     return (
-      <div className="min-h-screen bg-[#121212] text-white flex items-center justify-center">
-        <p className="text-lg animate-pulse">Carregando Orbis...</p>
+      <div className="min-h-screen flex items-center justify-center bg-[#121212] text-gray-400 text-sm">
+        Inicializando Orbis...
       </div>
     );
   }
 
-  if (!user) return <LoginScreen />;
+  if (!user) {
+    return <LoginScreen />;
+  }
+
+  const isAdmin = profile?.role?.trim().toLowerCase() === 'admin';
 
   return (
-    <div className="min-h-screen bg-[#121212] text-white pb-16">
-      <header className="bg-[#1A3656] px-6 py-4 flex flex-wrap items-center justify-between gap-4 sticky top-0 z-20 shadow-md">
-        <div>
-          <span className="font-bold text-xl tracking-wider">ORBIS</span>
-          <span className="ml-3 text-xs bg-white/15 px-2.5 py-1 rounded-full">{data.driveName}</span>
-        </div>
+    <div className="min-h-screen bg-[#121212] text-gray-100">
+      <header className="border-b border-gray-800 bg-[#1E1E1E]/90 backdrop-blur sticky top-0 z-20">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-xl bg-[#01B4E4]/15 border border-[#01B4E4]/30 flex items-center justify-center">
+              <Sprout className="w-5 h-5 text-[#4FC3F7]" />
+            </div>
+            <div>
+              <span className="font-bold text-white tracking-tight">{stationData.driveName}</span>
+              <span className="hidden sm:inline text-xs text-gray-400 ml-2">
+                Telemetria Agrometeorológica
+              </span>
+            </div>
+          </div>
 
-        <nav className="flex items-center gap-2" aria-label="Navegação principal">
-          <button
-            type="button"
-            aria-current={tab === 'dashboard' ? 'page' : undefined}
-            onClick={() => setTab('dashboard')}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-sm ${FOCUS} ${
-              tab === 'dashboard' ? 'bg-[#4FC3F7] text-black font-semibold' : 'bg-white/10 hover:bg-white/15'
-            }`}
-          >
-            <LayoutDashboard size={16} aria-hidden /> Painel
-          </button>
+          <div className="flex items-center gap-2">
+            {isAdmin && (
+              <nav className="flex items-center bg-[#121212] p-1 rounded-xl border border-gray-800 mr-2">
+                <button
+                  type="button"
+                  onClick={() => setTab('dashboard')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition ${
+                    tab === 'dashboard'
+                      ? 'bg-[#01B4E4] text-white'
+                      : 'text-gray-400 hover:text-white'
+                  }`}
+                >
+                  <LayoutDashboard className="w-3.5 h-3.5" />
+                  Painel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTab('admin')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition ${
+                    tab === 'admin'
+                      ? 'bg-[#01B4E4] text-white'
+                      : 'text-gray-400 hover:text-white'
+                  }`}
+                >
+                  <Shield className="w-3.5 h-3.5" />
+                  Admin
+                </button>
+              </nav>
+            )}
 
-          {isAdmin && (
             <button
               type="button"
-              aria-current={tab === 'admin' ? 'page' : undefined}
-              onClick={() => setTab('admin')}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-sm ${FOCUS} ${
-                tab === 'admin' ? 'bg-[#4FC3F7] text-black font-semibold' : 'bg-white/10 hover:bg-white/15'
-              }`}
+              onClick={() => signOut(auth)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#121212] hover:bg-gray-800 border border-gray-800 text-xs text-gray-300 transition"
             >
-              <Shield size={16} aria-hidden /> Admin
+              <LogOut className="w-3.5 h-3.5" />
+              Sair
             </button>
-          )}
-
-          <button
-            type="button"
-            onClick={() => signOut(auth)}
-            className={`p-2 rounded-xl bg-red-500/20 text-red-300 hover:bg-red-500/30 ${FOCUS}`}
-            title="Sair"
-            aria-label="Sair"
-          >
-            <LogOut size={16} />
-          </button>
-        </nav>
+          </div>
+        </div>
       </header>
 
-      {tab === 'admin' && isAdmin ? (
-        <AdminPanel user={user} onDriveUpdated={data.reloadStations} />
-      ) : (
-        <Dashboard data={data} />
-      )}
+      <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6">
+        {tab === 'admin' && isAdmin ? (
+          <AdminPanel user={user} onUsersChanged={stationData.reloadStations} />
+        ) : (
+          <Dashboard data={stationData} />
+        )}
+      </main>
     </div>
   );
 }
