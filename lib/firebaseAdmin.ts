@@ -1,30 +1,47 @@
-import { initializeApp, getApps, getApp, cert } from "firebase-admin/app";
-import { getAuth } from "firebase-admin/auth";
-import { getFirestore } from "firebase-admin/firestore";
+import * as admin from "firebase-admin";
 
-function getFirebaseAdminApp() {
-  if (getApps().length > 0) {
-    return getApp();
+function cleanEnv(val?: string) {
+  if (!val) return undefined;
+  return val.trim().replace(/^["']|["']$/g, "").replace(/\\n/g, "\n");
+}
+
+function getOrInitApp() {
+  if (admin.apps.length > 0) {
+    return admin.app();
   }
 
-  return initializeApp({
-    credential: cert({
-      projectId: process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID,
-      clientEmail: process.env.FIREBASE_ADMIN_CLIENT_EMAIL,
-      privateKey: process.env.FIREBASE_ADMIN_PRIVATE_KEY?.replace(/\\n/g, "\n"),
+  const projectId =
+    cleanEnv(process.env.FIREBASE_PROJECT_ID) ||
+    cleanEnv(process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID) ||
+    "orbis-auth-e35e7";
+
+  const clientEmail =
+    cleanEnv(process.env.FIREBASE_ADMIN_CLIENT_EMAIL) ||
+    cleanEnv(process.env.GOOGLE_CLIENT_EMAIL);
+
+  const privateKey =
+    cleanEnv(process.env.FIREBASE_ADMIN_PRIVATE_KEY) ||
+    cleanEnv(process.env.GOOGLE_PRIVATE_KEY);
+
+  if (!clientEmail || !privateKey) {
+    throw new Error(
+      `Variáveis do Firebase Admin ausentes na Vercel (clientEmail=${!!clientEmail}, privateKey=${!!privateKey}).`
+    );
+  }
+
+  return admin.initializeApp({
+    credential: admin.credential.cert({
+      projectId,
+      clientEmail,
+      privateKey,
     }),
   });
 }
 
-const adminApp = getFirebaseAdminApp();
-
-export const adminAuth = getAuth(adminApp);
-export const adminDb = getFirestore(adminApp);
-
 export function getAdminAuth() {
-  return adminAuth;
+  return getOrInitApp().auth();
 }
 
 export function getAdminDb() {
-  return adminDb;
+  return getOrInitApp().firestore();
 }
