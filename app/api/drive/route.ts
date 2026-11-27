@@ -4,6 +4,35 @@ import { verifyFirebaseToken, getFirestoreUserDoc } from "@/lib/firebaseAdmin";
 
 export const dynamic = "force-dynamic";
 
+const MONTH_MAP: Record<string, string> = {
+  january: "01", jan: "01", janeiro: "01",
+  february: "02", feb: "02", fevereiro: "02", fev: "02",
+  march: "03", mar: "03", marco: "03", "março": "03",
+  april: "04", apr: "04", abril: "04", abr: "04",
+  may: "05", maio: "05", mai: "05",
+  june: "06", jun: "06", junho: "06",
+  july: "07", jul: "07", julho: "07",
+  august: "08", aug: "08", agosto: "08", ago: "08",
+  september: "09", sep: "09", sept: "09", setembro: "09", set: "09",
+  october: "10", oct: "10", outubro: "10", out: "10",
+  november: "11", nov: "11", novembro: "11",
+  december: "12", dec: "12", dezembro: "12", dez: "12",
+};
+
+function normalizeOrbisDate(datePart: string, timePart: string): string {
+  const m = datePart.match(/^(\d{1,2})\/([A-Za-zÀ-ÿ0-9]+)\/(\d{4})$/);
+  if (!m) return `${datePart} ${timePart}`;
+
+  const day = m[1].padStart(2, "0");
+  const rawMonth = m[2].toLowerCase();
+  const month = /^\d+$/.test(rawMonth)
+    ? rawMonth.padStart(2, "0")
+    : MONTH_MAP[rawMonth] || "01";
+  const year = m[3];
+
+  return `${day}/${month}/${year} ${timePart}`;
+}
+
 function formatPrivateKey(key?: string) {
   if (!key) return undefined;
   return key.trim().replace(/^["']|["']$/g, "").replace(/\\n/g, "\n");
@@ -32,12 +61,12 @@ function getDriveClient() {
   return google.drive({ version: "v3", auth });
 }
 
-function parseNumber(val?: string): number | null {
-  if (!val) return null;
+function parseNumber(val?: string): number {
+  if (!val) return Number.NaN;
   const cleaned = val.trim().replace(",", ".");
-  if (!cleaned || /^nan$/i.test(cleaned) || cleaned === "-") return null;
+  if (!cleaned || /^nan$/i.test(cleaned) || cleaned === "-") return Number.NaN;
   const num = Number(cleaned);
-  return Number.isFinite(num) ? num : null;
+  return Number.isFinite(num) ? num : Number.NaN;
 }
 
 function parseReadingsFromText(raw: string) {
@@ -51,65 +80,72 @@ function parseReadingsFromText(raw: string) {
   const readings = [];
 
   for (const line of lines) {
-    // Suporta linhas separadas por espaço/tab (ex: "16:52 27/November/2026 E26UFJ 37.3 56.3 ...") ou CSV (; ou ,)
-    const cols =
-      line.includes(";")
-        ? line.split(";").map((c) => c.trim())
-        : line.includes(",")
-        ? line.split(",").map((c) => c.trim())
-        : line.split(/\s+/).map((c) => c.trim());
+    const cols = line.includes(";")
+      ? line.split(";").map((c) => c.trim())
+      : line.includes(",")
+      ? line.split(",").map((c) => c.trim())
+      : line.split(/\s+/).map((c) => c.trim());
 
-    if (cols.length < 4) continue;
-
-    // Ignora linha de cabeçalho textual
     if (/^(hora|time|data|date)/i.test(cols[0])) continue;
 
-    // Formato Sonda Orbis: HH:MM DD/Month/YYYY ESTACAO val1 val2 ...
+    // Formato Sonda Orbis:
+    // 2 colunas de timestamp (HH:MM, DD/Month/YYYY) + 10 colunas de dados:
+    // [estacao, temp, umid, t.solo, chuva, pressão, altitude, uv, bateria, vento] = 12 colunas no total
     const isOrbisLog =
       /^\d{1,2}:\d{2}(:\d{2})?$/.test(cols[0]) &&
-      /^\d{1,2}\/[A-Za-z0-9]+\/\d{4}$/.test(cols[1]);
+      /^\d{1,2}\/[A-Za-zÀ-ÿ0-9]+\/\d{4}$/.test(cols[1]);
 
     if (isOrbisLog) {
-      const hasStationCode = /^[A-Za-z0-9_-]+$/.test(cols[2]) && Number.isNaN(Number(cols[2]));
-      const offset = hasStationCode ? 3 : 2;
-      const timestamp = `${cols[1]} ${cols[0]}`;
+      // Ignora qualquer linha que não tenha exatamente as 10 colunas de dados completas
+      if (cols.length !== 12) continue;
+
+      const stationCode = cols[2].toUpperCase();
+      if (!/^[A-Za-z0-9_-]+$/.test(stationCode) || !Number.isNaN(Number(stationCode))) {
+        continue;
+      }
+
+      const timestamp = normalizeOrbisDate(cols[1], cols[0]);
+
+      // E26 não possui pluviômetro instalado (coluna 0.00 fixa ignorada)
+      const rawChuva = parseNumber(cols[6]);
+      const pluviometro =
+        stationCode.startsWith("E26") && rawChuva === 0 ? Number.NaN : rawChuva;
 
       readings.push({
         timestamp,
-        stationId: hasStationCode ? cols[2] : undefined,
-        temperatura: parseNumber(cols[offset]),
-        umidade: parseNumber(cols[offset + 1]),
-        pressao: parseNumber(cols[offset + 2]),
-        pluviometro: parseNumber(cols[offset + 3]),
-        qualidadeAr: parseNumber(cols[offset + 4]),
-        uv: parseNumber(cols[offset + 5]),
-        velocidadeVento: parseNumber(cols[offset + 6]),
-        bateria: parseNumber(cols[offset + 7]),
-        temperaturaSolo: parseNumber(cols[offset + 8]),
-        umidadeSolo: parseNumber(cols[offset + 9]),
+        estacao: stationCode,
+        temperatura: parseNumber(cols[3]),      // 2. temp
+        umidade: parseNumber(cols[4]),          // 3. umid
+        temperaturaSolo: parseNumber(cols[5]),  // 4. t.solo
+        pluviometro,                            // 5. chuva
+        pressao: parseNumber(cols[7]),          // 6. pressão
+        altitude: parseNumber(cols[8]),         // 7. altitude
+        uv: parseNumber(cols[9]),               // 8. uv
+        bateria: parseNumber(cols[10]),         // 9. bateria
+        velocidadeVento: parseNumber(cols[11]), // 10. vento
       });
       continue;
     }
 
-    // Fallback para CSV padrão (DD/MM/YYYY HH:MM val1 val2 ...)
+    // Fallback CSV padrão (2 colunas de data/hora + 9 sensores = 11 colunas mínimas)
     const isTwoDateCols =
       /^\d{2}\/\d{2}\/\d{4}$|^\d{4}-\d{2}-\d{2}$/.test(cols[0]) &&
       /^\d{2}:\d{2}/.test(cols[1]);
 
-    const timestamp = isTwoDateCols ? `${cols[0]} ${cols[1]}` : cols[0];
-    const offset = isTwoDateCols ? 2 : 1;
+    if (!isTwoDateCols || cols.length < 11) continue;
 
+    const timestamp = `${cols[0]} ${cols[1]}`;
     readings.push({
       timestamp,
-      temperatura: parseNumber(cols[offset]),
-      umidade: parseNumber(cols[offset + 1]),
-      pressao: parseNumber(cols[offset + 2]),
-      qualidadeAr: parseNumber(cols[offset + 3]),
-      pluviometro: parseNumber(cols[offset + 4]),
-      uv: parseNumber(cols[offset + 5]),
-      velocidadeVento: parseNumber(cols[offset + 6]),
-      temperaturaSolo: parseNumber(cols[offset + 7]),
-      umidadeSolo: parseNumber(cols[offset + 8]),
+      temperatura: parseNumber(cols[2]),
+      umidade: parseNumber(cols[3]),
+      temperaturaSolo: parseNumber(cols[4]),
+      pluviometro: parseNumber(cols[5]),
+      pressao: parseNumber(cols[6]),
+      altitude: parseNumber(cols[7]),
+      uv: parseNumber(cols[8]),
+      bateria: parseNumber(cols[9]),
+      velocidadeVento: parseNumber(cols[10]),
     });
   }
 
@@ -146,59 +182,72 @@ export async function GET(req: NextRequest) {
         userData.role?.trim().toLowerCase() === "admin"
           ? searchParams.get("folderId")
           : null;
-      const rootFolderId = (
-        overrideFolderId ||
-        userData.rootFolderId ||
-        ""
-      ).trim();
 
-      let rootName = "";
-      if (rootFolderId && !rootFolderId.startsWith("0A")) {
-        try {
-          const rootMeta = await drive.files.get({
-            fileId: rootFolderId,
-            fields: "id, name",
-            supportsAllDrives: true,
-          });
-          rootName = rootMeta.data.name || "";
-        } catch {
-          // Ignora falha de metadado da pasta raiz
+      const rawFolders = (overrideFolderId || userData.rootFolderId || "")
+        .split(/[\s,;]+/)
+        .map((id: string) => id.trim())
+        .filter(Boolean);
+
+      const stationMap = new Map<string, { id: string; name: string }>();
+      let firstRootName = "";
+
+      for (const rootFolderId of rawFolders) {
+        let rootName = "";
+        if (!rootFolderId.startsWith("0A")) {
+          try {
+            const rootMeta = await drive.files.get({
+              fileId: rootFolderId,
+              fields: "id, name",
+              supportsAllDrives: true,
+            });
+            rootName = rootMeta.data.name || "";
+            if (!firstRootName) firstRootName = rootName;
+          } catch {
+            // Ignora falha de metadado da pasta raiz
+          }
         }
-      }
 
-      const driveName =
-        userData.driveLabel || rootName || userData.name || "Orbis";
-
-      const query =
-        !rootFolderId || rootFolderId.startsWith("0A")
+        const query = rootFolderId.startsWith("0A")
           ? `mimeType = 'application/vnd.google-apps.folder' and trashed = false`
           : `'${rootFolderId}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`;
 
-      const foldersRes = await drive.files.list({
-        q: query,
-        fields: "files(id, name, parents)",
-        orderBy: "name",
-        pageSize: 100,
-        supportsAllDrives: true,
-        includeItemsFromAllDrives: true,
-      });
+        const foldersRes = await drive.files.list({
+          q: query,
+          fields: "files(id, name, parents)",
+          orderBy: "name",
+          pageSize: 100,
+          supportsAllDrives: true,
+          includeItemsFromAllDrives: true,
+        });
 
-      const allFolders = foldersRes.data.files || [];
-      const folderIds = new Set(allFolders.map((f) => f.id));
-      let stations =
-        !rootFolderId || rootFolderId.startsWith("0A")
+        const allFolders = foldersRes.data.files || [];
+        const folderIds = new Set(allFolders.map((f) => f.id));
+        const subStations = rootFolderId.startsWith("0A")
           ? allFolders.filter(
               (f) => !f.parents || !f.parents.some((p) => folderIds.has(p))
             )
           : allFolders;
 
-      if (stations.length === 0 && rootFolderId && !rootFolderId.startsWith("0A")) {
-        stations = [{ id: rootFolderId, name: rootName || driveName }];
+        if (subStations.length > 0) {
+          for (const st of subStations) {
+            if (st.id && st.name) stationMap.set(st.id, { id: st.id, name: st.name });
+          }
+        } else if (!rootFolderId.startsWith("0A")) {
+          stationMap.set(rootFolderId, {
+            id: rootFolderId,
+            name: rootName || userData.driveLabel || "Estação",
+          });
+        }
       }
+
+      const driveName =
+        userData.driveLabel || firstRootName || userData.name || "Orbis";
 
       return NextResponse.json({
         driveName,
-        stations: stations.map(({ id, name }) => ({ id, name })),
+        stations: Array.from(stationMap.values()).sort((a, b) =>
+          a.name.localeCompare(b.name, "pt-BR")
+        ),
       });
     }
 

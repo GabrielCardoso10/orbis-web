@@ -11,20 +11,22 @@ import {
   LinearScale,
   PointElement,
   LineElement,
+  BarElement,
   Tooltip,
   Filler,
   ChartOptions,
 } from 'chart.js';
-import { Line } from 'react-chartjs-2';
+import { Line, Bar } from 'react-chartjs-2';
 import {
   Thermometer,
   Droplets,
   Gauge,
   Wind,
-  Haze,
   Sun,
   CloudRain,
   Sprout,
+  Mountain,
+  BatteryCharging,
   LogOut,
   Shield,
   LayoutDashboard,
@@ -36,6 +38,7 @@ import {
   Trash2,
   Check,
   X,
+  Plus,
   Dices,
   Eye,
   EyeOff,
@@ -43,10 +46,12 @@ import {
   TrendingDown,
   Minus,
   MapPin,
+  BarChart3,
+  LineChart,
   type LucideIcon,
 } from 'lucide-react';
 
-ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, Tooltip, Filler);
+ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, BarElement, Tooltip, Filler);
 
 /* -------------------------------------------------------------------------- */
 /*  Tipos e constantes                                                        */
@@ -56,13 +61,13 @@ interface StationReading {
   timestamp: string;
   temperatura: number | null;
   umidade: number | null;
-  pressao: number | null;
-  qualidadeAr: number | null;
-  pluviometro: number | null;
-  uv: number | null;
-  velocidadeVento: number | null;
   temperaturaSolo: number | null;
-  umidadeSolo: number | null;
+  pluviometro: number | null;
+  pressao: number | null;
+  altitude: number | null;
+  uv: number | null;
+  bateria: number | null;
+  velocidadeVento: number | null;
 }
 
 type SensorKey = keyof Omit<StationReading, 'timestamp'>;
@@ -72,7 +77,7 @@ type RangeKey = '24h' | '7d';
 interface SensorMeta {
   label: string;
   unit: string;
-  group: 'air' | 'soil';
+  group: 'air' | 'soil' | 'system';
   icon: LucideIcon;
   decimals: number;
 }
@@ -111,17 +116,17 @@ const SENSORS: Record<SensorKey, SensorMeta> = {
   temperatura: { label: 'Temp. Ar', unit: '°C', group: 'air', icon: Thermometer, decimals: 1 },
   umidade: { label: 'Umidade Ar', unit: '%', group: 'air', icon: Droplets, decimals: 1 },
   pressao: { label: 'Pressão', unit: 'mbar', group: 'air', icon: Gauge, decimals: 1 },
-  qualidadeAr: { label: 'Qual. Ar', unit: 'ppm', group: 'air', icon: Haze, decimals: 0 },
+  altitude: { label: 'Altitude', unit: 'm', group: 'air', icon: Mountain, decimals: 0 },
   uv: { label: 'Índice UV', unit: '', group: 'air', icon: Sun, decimals: 1 },
-  pluviometro: { label: 'Chuva', unit: 'mm/h', group: 'air', icon: CloudRain, decimals: 1 },
+  pluviometro: { label: 'Chuva', unit: 'mm/dia', group: 'air', icon: CloudRain, decimals: 1 },
   velocidadeVento: { label: 'Vento', unit: 'm/s', group: 'air', icon: Wind, decimals: 1 },
   temperaturaSolo: { label: 'Temp. Solo', unit: '°C', group: 'soil', icon: Sprout, decimals: 1 },
-  umidadeSolo: { label: 'Umid. Solo', unit: '%', group: 'soil', icon: Droplets, decimals: 1 },
+  bateria: { label: 'Bateria', unit: 'V', group: 'system', icon: BatteryCharging, decimals: 2 },
 };
 
 const SENSOR_KEYS = Object.keys(SENSORS) as SensorKey[];
 const AIR_KEYS = SENSOR_KEYS.filter((k) => SENSORS[k].group === 'air');
-const SOIL_KEYS = SENSOR_KEYS.filter((k) => SENSORS[k].group === 'soil');
+const SOIL_AND_SYS_KEYS = SENSOR_KEYS.filter((k) => SENSORS[k].group === 'soil' || SENSORS[k].group === 'system');
 
 const REFRESH_INTERVAL_MS = 5 * 60 * 1000;
 const STALE_AFTER_MIN = 90;
@@ -143,8 +148,6 @@ const MONTH_NAMES: Record<string, string> = {
 
 /* -------------------------------------------------------------------------- */
 /*  Identidade visual Orbis (roxo/violeta sobre preto)                         */
-/*  fundo #07050D · superfície #110D1B · borda #272038                         */
-/*  primária #7C3AED · realce #A78BFA · profunda #5B21B6                       */
 /* -------------------------------------------------------------------------- */
 
 const FOCUS = 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#A78BFA] focus-visible:ring-offset-2 focus-visible:ring-offset-[#07050D]';
@@ -178,13 +181,6 @@ async function safeJson(res: Response) {
   }
 }
 
-/**
- * Aceita:
- * - "dd/mm/aaaa hh:mm[:ss]"
- * - "dd/Month/aaaa hh:mm[:ss]" (ex: "27/November/2026 16:52")
- * - "hh:mm[:ss] dd/Month/aaaa" (ex: "16:52 27/November/2026")
- * - "aaaa-mm-dd hh:mm[:ss]"
- */
 function parseTimestamp(ts: string): Date | null {
   if (!ts) return null;
   const clean = ts.trim();
@@ -216,10 +212,14 @@ function parseTimestamp(ts: string): Date | null {
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
-/** aaaa-mm-dd no fuso local (compatível com <input type="date">). */
 function toDateKey(d: Date) {
   const p = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+function formatDateKeyLabel(dateKey: string) {
+  const [y, m, d] = dateKey.split('-');
+  return y && m && d ? `${d}/${m}` : dateKey;
 }
 
 function formatValue(value: number | null | undefined, meta: SensorMeta, withUnit = true) {
@@ -242,11 +242,21 @@ function timeAgo(date: Date) {
   return `há ${Math.floor(h / 24)} d`;
 }
 
-/** Aceita o ID puro ou a URL completa da pasta do Google Drive. */
-function extractFolderId(input: string) {
-  const value = input.trim();
-  const m = value.match(/folders\/([a-zA-Z0-9_-]+)/) ?? value.match(/[?&]id=([a-zA-Z0-9_-]+)/);
-  return m ? m[1] : value;
+function extractSingleFolderId(input: string): string {
+  const part = input.trim();
+  if (!part) return '';
+  const m = part.match(/folders\/([a-zA-Z0-9_-]+)/) ?? part.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+  return m ? m[1] : part;
+}
+
+function parseFolderList(input?: string): string[] {
+  if (!input) return [];
+  const unique = new Set<string>();
+  for (const raw of input.split(/[\s,;]+/)) {
+    const id = extractSingleFolderId(raw);
+    if (id) unique.add(id);
+  }
+  return Array.from(unique);
 }
 
 function generatePassword(length = 12) {
@@ -560,7 +570,13 @@ function Dashboard({ data }: { data: ReturnType<typeof useStationData> }) {
   const [selectedSensor, setSelectedSensor] = useState<SensorKey>('temperatura');
   const [selectedDate, setSelectedDate] = useState('');
   const [range, setRange] = useState<RangeKey>('24h');
+  const [chartType, setChartType] = useState<'line' | 'bar'>('line');
   const filterMode: RangeKey | 'day' = selectedDate ? 'day' : range;
+
+  const handleSelectSensor = useCallback((key: SensorKey) => {
+    setSelectedSensor(key);
+    setChartType(key === 'pluviometro' ? 'bar' : 'line');
+  }, []);
 
   const parsed = useMemo<ParsedReading[]>(() => {
     const out: ParsedReading[] = [];
@@ -574,21 +590,41 @@ function Dashboard({ data }: { data: ReturnType<typeof useStationData> }) {
   const filtered = useMemo(() => {
     if (!parsed.length) return [];
     if (filterMode === 'day') return parsed.filter((r) => toDateKey(r.date) === selectedDate);
-    const span = filterMode === '7d' ? 7 : 1;
+    const span = filterMode === '7d' || selectedSensor === 'pluviometro' ? 7 : 1;
     const cutoff = parsed[parsed.length - 1].date.getTime() - span * 24 * 60 * 60 * 1000;
     return parsed.filter((r) => r.date.getTime() >= cutoff);
-  }, [parsed, filterMode, selectedDate]);
+  }, [parsed, filterMode, selectedDate, selectedSensor]);
 
   const meta = SENSORS[selectedSensor];
-  const latest = filtered.length ? filtered[filtered.length - 1] : null;
   const latestOverall = parsed.length ? parsed[parsed.length - 1] : null;
-
   const stale = latestOverall ? (Date.now() - latestOverall.date.getTime()) / 60000 > STALE_AFTER_MIN : false;
 
-  /** Última leitura válida e variação em relação à anterior, por sensor. */
+  const dailyRain = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const r of parsed) {
+      const v = r.pluviometro;
+      if (v == null || !Number.isFinite(v)) continue;
+      const key = toDateKey(r.date);
+      map.set(key, (map.get(key) ?? 0) + v);
+    }
+    return Array.from(map.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([dateKey, total]) => ({ dateKey, total }));
+  }, [parsed]);
+
   const trends = useMemo(() => {
     const out = {} as Record<SensorKey, { value: number | null; delta: number | null }>;
     for (const key of SENSOR_KEYS) {
+      if (key === 'pluviometro') {
+        const lastDay = dailyRain.length ? dailyRain[dailyRain.length - 1] : null;
+        const prevDay = dailyRain.length > 1 ? dailyRain[dailyRain.length - 2] : null;
+        out[key] = {
+          value: lastDay ? lastDay.total : null,
+          delta: lastDay && prevDay ? lastDay.total - prevDay.total : null,
+        };
+        continue;
+      }
+
       let value: number | null = null;
       let delta: number | null = null;
       for (let i = filtered.length - 1; i >= 0; i--) {
@@ -604,11 +640,37 @@ function Dashboard({ data }: { data: ReturnType<typeof useStationData> }) {
       out[key] = { value, delta };
     }
     return out;
-  }, [filtered]);
+  }, [filtered, dailyRain]);
+
+  const series = useMemo(() => {
+    if (selectedSensor === 'pluviometro') {
+      const visibleDays =
+        filterMode === 'day'
+          ? dailyRain.filter((d) => d.dateKey === selectedDate)
+          : dailyRain.slice(-7);
+      return visibleDays.map((d) => ({
+        label: formatDateKeyLabel(d.dateKey),
+        tooltipTitle: `${formatDateKeyLabel(d.dateKey)}/${d.dateKey.slice(0, 4)} (Acumulado diário)`,
+        value: d.total as number | null,
+      }));
+    }
+
+    const showDate = filterMode === '7d';
+    return filtered.map((r) => {
+      const val = r[selectedSensor];
+      return {
+        label: showDate
+          ? r.date.toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+          : r.date.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+        tooltipTitle: r.date.toLocaleString('pt-BR'),
+        value: val != null && Number.isFinite(val) ? val : null,
+      };
+    });
+  }, [selectedSensor, dailyRain, filterMode, selectedDate, filtered]);
 
   const values = useMemo(
-    () => filtered.map((r) => r[selectedSensor]).filter((v): v is number => v != null && Number.isFinite(v)),
-    [filtered, selectedSensor]
+    () => series.map((s) => s.value).filter((v): v is number => v != null && Number.isFinite(v)),
+    [series]
   );
 
   const stats = useMemo(() => {
@@ -625,16 +687,8 @@ function Dashboard({ data }: { data: ReturnType<typeof useStationData> }) {
   }, [values]);
 
   const chartData = useMemo(() => {
-    const showDate = filterMode === '7d';
-    const labels = filtered.map((r) =>
-      showDate
-        ? r.date.toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
-        : r.date.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })
-    );
-    const points = filtered.map((r) => {
-      const val = r[selectedSensor];
-      return val != null && Number.isFinite(val) ? val : null;
-    });
+    const labels = series.map((s) => s.label);
+    const points = series.map((s) => s.value);
 
     return {
       labels,
@@ -643,28 +697,34 @@ function Dashboard({ data }: { data: ReturnType<typeof useStationData> }) {
           label: `${meta.label}${meta.unit ? ` (${meta.unit})` : ''}`,
           data: points,
           borderColor: '#8B5CF6',
-          backgroundColor: (ctx: { chart: ChartJS }) => {
-            const { ctx: c, chartArea } = ctx.chart;
-            if (!chartArea) return 'rgba(124, 58, 237, 0.15)';
-            const g = c.createLinearGradient(0, chartArea.top, 0, chartArea.bottom);
-            g.addColorStop(0, 'rgba(139, 92, 246, 0.38)');
-            g.addColorStop(1, 'rgba(139, 92, 246, 0)');
-            return g;
-          },
-          borderWidth: 2,
+          backgroundColor:
+            chartType === 'bar'
+              ? 'rgba(139, 92, 246, 0.72)'
+              : (ctx: { chart: ChartJS }) => {
+                  const { ctx: c, chartArea } = ctx.chart;
+                  if (!chartArea) return 'rgba(124, 58, 237, 0.15)';
+                  const g = c.createLinearGradient(0, chartArea.top, 0, chartArea.bottom);
+                  g.addColorStop(0, 'rgba(139, 92, 246, 0.38)');
+                  g.addColorStop(1, 'rgba(139, 92, 246, 0)');
+                  return g;
+                },
+          hoverBackgroundColor: '#A78BFA',
+          borderRadius: chartType === 'bar' ? 8 : 0,
+          maxBarThickness: 42,
+          borderWidth: chartType === 'bar' ? 1 : 2,
           pointRadius: points.length > 80 ? 0 : 2.5,
           pointHoverRadius: 5,
           pointBackgroundColor: '#C4B5FD',
           pointBorderColor: '#07050D',
           tension: 0.3,
-          fill: true,
+          fill: chartType === 'line',
           spanGaps: true,
         },
       ],
     };
-  }, [filtered, selectedSensor, meta, filterMode]);
+  }, [series, meta, chartType]);
 
-  const chartOptions = useMemo<ChartOptions<'line'>>(
+  const chartOptions = useMemo<ChartOptions<any>>(
     () => ({
       responsive: true,
       maintainAspectRatio: false,
@@ -680,12 +740,11 @@ function Dashboard({ data }: { data: ReturnType<typeof useStationData> }) {
           bodyColor: '#F9FAFB',
           displayColors: false,
           callbacks: {
-            title: (items) => {
+            title: (items: any[]) => {
               const idx = items[0]?.dataIndex ?? 0;
-              const item = filtered[idx];
-              return item ? item.date.toLocaleString('pt-BR') : '';
+              return series[idx]?.tooltipTitle ?? '';
             },
-            label: (ctx) => `${meta.label}: ${formatValue(ctx.parsed.y, meta)}`,
+            label: (ctx: any) => `${meta.label}: ${formatValue(ctx.parsed.y, meta)}`,
           },
         },
       },
@@ -695,16 +754,26 @@ function Dashboard({ data }: { data: ReturnType<typeof useStationData> }) {
           ticks: { color: '#9CA3AF', maxTicksLimit: 10, maxRotation: 0 },
         },
         y: {
+          beginAtZero: selectedSensor === 'pluviometro',
           grid: { color: 'rgba(167,139,250,0.06)' },
           ticks: { color: '#9CA3AF' },
         },
       },
     }),
-    [filtered, meta]
+    [series, meta, selectedSensor]
   );
 
   const stationName = stations.find((s) => s.id === selectedStation)?.name;
-  const periodLabel = filterMode === 'day' ? 'no dia selecionado' : filterMode === '7d' ? 'nos últimos 7 dias' : 'nas últimas 24 horas';
+  const periodLabel =
+    selectedSensor === 'pluviometro'
+      ? filterMode === 'day'
+        ? 'no dia selecionado (acumulado)'
+        : 'nos últimos dias (acumulado diário)'
+      : filterMode === 'day'
+      ? 'no dia selecionado'
+      : filterMode === '7d'
+      ? 'nos últimos 7 dias'
+      : 'nas últimas 24 horas';
 
   const segment = (on: boolean) =>
     `px-3 py-1.5 rounded-lg text-sm transition ${FOCUS} ${
@@ -736,14 +805,14 @@ function Dashboard({ data }: { data: ReturnType<typeof useStationData> }) {
         <div className="flex flex-wrap items-end gap-4">
           <div>
             <label htmlFor="station-select" className="block text-xs font-medium text-gray-400 mb-1.5">
-              Estação
+              Estação {stations.length > 1 ? `(${stations.length} disponíveis)` : ''}
             </label>
             <select
               id="station-select"
               value={selectedStation}
               onChange={(e) => setSelectedStation(e.target.value)}
               disabled={stations.length === 0}
-              className={`px-3 py-2 rounded-xl text-sm min-w-[200px] ${FIELD} ${FOCUS}`}
+              className={`px-3 py-2 rounded-xl text-sm min-w-[220px] ${FIELD} ${FOCUS}`}
             >
               {stations.length === 0 && <option value="">Carregando...</option>}
               {stations.map((s) => (
@@ -851,7 +920,7 @@ function Dashboard({ data }: { data: ReturnType<typeof useStationData> }) {
         <h2 id="sec-air" className="text-sm font-semibold text-gray-300 mb-3">
           Atmosfera e superfície
         </h2>
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-3">
+        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
           {AIR_KEYS.map((key) => (
             <SensorCard
               key={key}
@@ -860,19 +929,19 @@ function Dashboard({ data }: { data: ReturnType<typeof useStationData> }) {
               delta={trends[key].delta}
               active={selectedSensor === key}
               loading={loading}
-              onSelect={setSelectedSensor}
+              onSelect={handleSelectSensor}
             />
           ))}
         </div>
       </section>
 
-      {/* Cards de sensores — Solo */}
+      {/* Cards de sensores — Solo & Estação */}
       <section aria-labelledby="sec-soil">
         <h2 id="sec-soil" className="text-sm font-semibold text-gray-300 mb-3">
-          Solo
+          Solo e estação
         </h2>
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-          {SOIL_KEYS.map((key) => (
+          {SOIL_AND_SYS_KEYS.map((key) => (
             <SensorCard
               key={key}
               sensorKey={key}
@@ -880,7 +949,7 @@ function Dashboard({ data }: { data: ReturnType<typeof useStationData> }) {
               delta={trends[key].delta}
               active={selectedSensor === key}
               loading={loading}
-              onSelect={setSelectedSensor}
+              onSelect={handleSelectSensor}
             />
           ))}
         </div>
@@ -893,11 +962,38 @@ function Dashboard({ data }: { data: ReturnType<typeof useStationData> }) {
             <h3 className="text-base font-semibold text-white">{meta.label}</h3>
             <p className="text-xs text-gray-400">
               {stationName ? `${stationName} · ` : ''}
-              {filtered.length} leituras {periodLabel}
+              {series.length} {selectedSensor === 'pluviometro' ? 'dias' : 'leituras'} {periodLabel}
             </p>
           </div>
 
-          <div className="flex items-center gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <div role="group" aria-label="Tipo de gráfico" className="flex p-1 rounded-xl bg-[#07050D] border border-[#272038]">
+              <button
+                type="button"
+                aria-pressed={chartType === 'bar'}
+                onClick={() => setChartType('bar')}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg transition ${FOCUS} ${
+                  chartType === 'bar' ? 'bg-[#7C3AED] text-white font-medium' : 'text-gray-400 hover:text-white'
+                }`}
+                title="Exibir em barras"
+              >
+                <BarChart3 className="w-3.5 h-3.5" />
+                Barras
+              </button>
+              <button
+                type="button"
+                aria-pressed={chartType === 'line'}
+                onClick={() => setChartType('line')}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg transition ${FOCUS} ${
+                  chartType === 'line' ? 'bg-[#7C3AED] text-white font-medium' : 'text-gray-400 hover:text-white'
+                }`}
+                title="Exibir em linha"
+              >
+                <LineChart className="w-3.5 h-3.5" />
+                Linha
+              </button>
+            </div>
+
             {(
               [
                 ['Mínima', stats.min],
@@ -915,7 +1011,11 @@ function Dashboard({ data }: { data: ReturnType<typeof useStationData> }) {
 
         <div className="h-72 sm:h-80 w-full">
           {values.length > 0 ? (
-            <Line data={chartData} options={chartOptions} />
+            chartType === 'bar' ? (
+              <Bar data={chartData} options={chartOptions} />
+            ) : (
+              <Line data={chartData} options={chartOptions} />
+            )
           ) : (
             <div className="h-full flex flex-col items-center justify-center gap-1 text-sm text-gray-400 border border-dashed border-[#272038] rounded-xl text-center px-4">
               {loading ? (
@@ -960,6 +1060,137 @@ function Dashboard({ data }: { data: ReturnType<typeof useStationData> }) {
 }
 
 /* -------------------------------------------------------------------------- */
+/*  Seletor visual de múltiplas estações (Admin)                              */
+/* -------------------------------------------------------------------------- */
+
+function StationFoldersEditor({
+  stationIds,
+  onChange,
+  availableFolders,
+  compact = false,
+}: {
+  stationIds: string[];
+  onChange: (nextIds: string[]) => void;
+  availableFolders: DriveFolder[];
+  compact?: boolean;
+}) {
+  const [draft, setDraft] = useState('');
+
+  const folderNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const f of availableFolders) map.set(f.id, f.name);
+    return map;
+  }, [availableFolders]);
+
+  function addFromInput() {
+    const parsed = parseFolderList(draft);
+    if (parsed.length === 0) return;
+    const next = Array.from(new Set([...stationIds, ...parsed]));
+    onChange(next);
+    setDraft('');
+  }
+
+  function addById(id: string) {
+    if (!id) return;
+    if (!stationIds.includes(id)) {
+      onChange([...stationIds, id]);
+    }
+  }
+
+  function removeId(id: string) {
+    onChange(stationIds.filter((item) => item !== id));
+  }
+
+  return (
+    <div className="space-y-2.5">
+      {/* Lista de estações já vinculadas em formato de chips */}
+      {stationIds.length > 0 ? (
+        <div className="flex flex-wrap gap-1.5">
+          {stationIds.map((id, index) => {
+            const friendlyName = folderNameMap.get(id);
+            return (
+              <span
+                key={id}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#7C3AED]/15 border border-[#7C3AED]/40 text-xs text-[#E9D5FF]"
+                title={`ID: ${id}`}
+              >
+                <MapPin className="w-3 h-3 text-[#A78BFA] shrink-0" />
+                <span className="font-medium">
+                  {friendlyName || `Estação ${index + 1}`}
+                </span>
+                <span className="font-mono text-[10px] text-gray-400">
+                  ({id.slice(0, 6)}…)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => removeId(id)}
+                  aria-label={`Remover estação ${friendlyName || id}`}
+                  className="ml-0.5 p-0.5 rounded hover:bg-red-500/30 text-gray-300 hover:text-red-200 transition"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </span>
+            );
+          })}
+        </div>
+      ) : (
+        <p className="text-xs text-gray-500">Nenhuma estação vinculada ainda.</p>
+      )}
+
+      {/* Barra para adicionar nova estação por URL/ID ou seletor */}
+      <div className={`flex ${compact ? 'flex-col' : 'flex-col sm:flex-row'} gap-2`}>
+        <div className="flex flex-1 gap-2">
+          <input
+            type="text"
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                addFromInput();
+              }
+            }}
+            placeholder="Cole o ID ou link da pasta da estação..."
+            className={`w-full ${compact ? `px-2.5 py-1.5 rounded-lg text-xs ${FIELD} ${FOCUS}` : INPUT}`}
+          />
+          <button
+            type="button"
+            onClick={addFromInput}
+            disabled={!draft.trim()}
+            className={`inline-flex items-center gap-1 shrink-0 ${
+              compact ? 'px-2.5 py-1.5 rounded-lg text-xs' : 'px-3.5 py-2.5 text-xs'
+            } bg-[#7C3AED] hover:bg-[#6D28D9] disabled:opacity-40 text-white font-medium transition ${FOCUS}`}
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Adicionar
+          </button>
+        </div>
+
+        {availableFolders.length > 0 && (
+          <select
+            value=""
+            aria-label="Escolher pasta do Drive"
+            onChange={(e) => {
+              if (e.target.value) addById(e.target.value);
+            }}
+            className={compact ? `px-2.5 py-1.5 rounded-lg text-xs ${FIELD} ${FOCUS}` : INPUT}
+          >
+            <option value="">+ Selecionar pasta compartilhada...</option>
+            {availableFolders
+              .filter((f) => !stationIds.includes(f.id))
+              .map((f) => (
+                <option key={f.id} value={f.id}>
+                  {f.name}
+                </option>
+              ))}
+          </select>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
 /*  Painel Administrativo                                                     */
 /* -------------------------------------------------------------------------- */
 
@@ -973,16 +1204,22 @@ function AdminPanel({ user, onUsersChanged }: { user: User; onUsersChanged: () =
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [driveLabel, setDriveLabel] = useState('');
-  const [rootFolderId, setRootFolderId] = useState('');
+  const [stationIds, setStationIds] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
 
   const [editingUid, setEditingUid] = useState<string | null>(null);
   const [editName, setEditName] = useState('');
   const [editLabel, setEditLabel] = useState('');
-  const [editFolder, setEditFolder] = useState('');
+  const [editStationIds, setEditStationIds] = useState<string[]>([]);
   const [editPassword, setEditPassword] = useState('');
 
   const cellInput = `px-2 py-1 rounded-lg w-full text-white ${FIELD} ${FOCUS}`;
+
+  const folderNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const f of folders) map.set(f.id, f.name);
+    return map;
+  }, [folders]);
 
   useEffect(() => {
     if (!feedback || feedback.type === 'err') return;
@@ -1018,6 +1255,11 @@ function AdminPanel({ user, onUsersChanged }: { user: User; onUsersChanged: () =
 
   async function handleCreate(e: React.FormEvent) {
     e.preventDefault();
+    if (stationIds.length === 0) {
+      setFeedback({ type: 'err', text: 'Adicione pelo menos uma estação (pasta do Drive) para o cliente.' });
+      return;
+    }
+
     setSaving(true);
     setFeedback(null);
     try {
@@ -1029,7 +1271,7 @@ function AdminPanel({ user, onUsersChanged }: { user: User; onUsersChanged: () =
           email: email.trim(),
           password,
           driveLabel: driveLabel.trim() || name.trim(),
-          rootFolderId: extractFolderId(rootFolderId),
+          rootFolderId: stationIds.join(', '),
           role: 'client',
         }),
       });
@@ -1040,7 +1282,7 @@ function AdminPanel({ user, onUsersChanged }: { user: User; onUsersChanged: () =
       setEmail('');
       setPassword('');
       setDriveLabel('');
-      setRootFolderId('');
+      setStationIds([]);
       setFeedback({ type: 'ok', text: 'Cliente cadastrado com sucesso.' });
       await fetchUsers();
       onUsersChanged();
@@ -1055,11 +1297,16 @@ function AdminPanel({ user, onUsersChanged }: { user: User; onUsersChanged: () =
     setEditingUid(u.uid);
     setEditName(u.name || '');
     setEditLabel(u.driveLabel || '');
-    setEditFolder(u.rootFolderId || '');
+    setEditStationIds(parseFolderList(u.rootFolderId));
     setEditPassword('');
   }
 
   async function saveEdit(uid: string) {
+    if (editStationIds.length === 0) {
+      setFeedback({ type: 'err', text: 'Mantenha pelo menos uma estação vinculada ao cliente.' });
+      return;
+    }
+
     setSaving(true);
     setFeedback(null);
     try {
@@ -1070,7 +1317,7 @@ function AdminPanel({ user, onUsersChanged }: { user: User; onUsersChanged: () =
           uid,
           name: editName.trim(),
           driveLabel: editLabel.trim(),
-          rootFolderId: extractFolderId(editFolder),
+          rootFolderId: editStationIds.join(', '),
           ...(editPassword.trim().length >= 6 ? { password: editPassword.trim() } : {}),
         }),
       });
@@ -1078,7 +1325,7 @@ function AdminPanel({ user, onUsersChanged }: { user: User; onUsersChanged: () =
       if (!res.ok) throw new Error(data.error || 'Erro ao atualizar cliente.');
 
       setEditingUid(null);
-      setFeedback({ type: 'ok', text: 'Cliente atualizado.' });
+      setFeedback({ type: 'ok', text: 'Cliente e estações atualizados.' });
       await fetchUsers();
       onUsersChanged();
     } catch (err: any) {
@@ -1125,86 +1372,84 @@ function AdminPanel({ user, onUsersChanged }: { user: User; onUsersChanged: () =
       )}
 
       {/* Formulário novo cliente */}
-      <form onSubmit={handleCreate} className={`${SURFACE} p-6 space-y-4`}>
+      <form onSubmit={handleCreate} className={`${SURFACE} p-6 space-y-5`}>
         <h2 className="text-base font-semibold text-white flex items-center gap-2">
           <UserPlus className="w-5 h-5 text-[#A78BFA]" />
           Cadastrar novo cliente
         </h2>
 
-        <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
-          <input
-            type="text"
-            required
-            aria-label="Nome do cliente"
-            placeholder="Nome do cliente"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            className={INPUT}
-          />
-          <input
-            type="email"
-            required
-            aria-label="E-mail de acesso"
-            placeholder="E-mail de acesso"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            className={INPUT}
-          />
-          <div className="flex gap-2">
+        <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div>
+            <label className={LABEL}>Nome do cliente</label>
             <input
               type="text"
               required
-              minLength={6}
-              aria-label="Senha"
-              placeholder="Senha (mín. 6 caracteres)"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
+              placeholder="Ex: Maurício Bolzam"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
               className={`w-full ${INPUT}`}
             />
-            <button
-              type="button"
-              onClick={() => setPassword(generatePassword())}
-              title="Gerar senha aleatória"
-              aria-label="Gerar senha aleatória"
-              className={`${BTN_GHOST} px-3`}
-            >
-              <Dices className="w-4 h-4" />
-            </button>
           </div>
-          <input
-            type="text"
-            aria-label="Rótulo do painel"
-            placeholder="Rótulo do painel (ex: Fazenda Santa Luzia)"
-            value={driveLabel}
-            onChange={(e) => setDriveLabel(e.target.value)}
-            className={INPUT}
+          <div>
+            <label className={LABEL}>E-mail de acesso</label>
+            <input
+              type="email"
+              required
+              placeholder="cliente@email.com"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              className={`w-full ${INPUT}`}
+            />
+          </div>
+          <div>
+            <label className={LABEL}>Senha</label>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                required
+                minLength={6}
+                placeholder="Mín. 6 caracteres"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                className={`w-full ${INPUT}`}
+              />
+              <button
+                type="button"
+                onClick={() => setPassword(generatePassword())}
+                title="Gerar senha aleatória"
+                aria-label="Gerar senha aleatória"
+                className={`${BTN_GHOST} px-3`}
+              >
+                <Dices className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+          <div>
+            <label className={LABEL}>Rótulo do painel</label>
+            <input
+              type="text"
+              placeholder="Ex: Fazenda Santa Luzia"
+              value={driveLabel}
+              onChange={(e) => setDriveLabel(e.target.value)}
+              className={`w-full ${INPUT}`}
+            />
+          </div>
+        </div>
+
+        <div className="p-4 rounded-xl bg-[#07050D]/70 border border-[#272038] space-y-2">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-gray-300">
+              Estações vinculadas ({stationIds.length})
+            </span>
+            <span className="text-[11px] text-gray-500">
+              Adicione quantas pastas/estações este cliente poderá visualizar
+            </span>
+          </div>
+          <StationFoldersEditor
+            stationIds={stationIds}
+            onChange={setStationIds}
+            availableFolders={folders}
           />
-          <input
-            type="text"
-            required
-            aria-label="ID ou URL da pasta no Google Drive"
-            placeholder="ID ou URL da pasta no Google Drive"
-            value={rootFolderId}
-            onChange={(e) => setRootFolderId(e.target.value)}
-            className={INPUT}
-          />
-          {folders.length > 0 && (
-            <select
-              value=""
-              aria-label="Selecionar pasta compartilhada"
-              onChange={(e) => {
-                if (e.target.value) setRootFolderId(e.target.value);
-              }}
-              className={INPUT}
-            >
-              <option value="">Selecionar pasta compartilhada...</option>
-              {folders.map((f) => (
-                <option key={f.id} value={f.id}>
-                  {f.name}
-                </option>
-              ))}
-            </select>
-          )}
         </div>
 
         <button type="submit" disabled={saving} className={`px-5 py-2.5 text-sm ${BTN_PRIMARY}`}>
@@ -1229,7 +1474,7 @@ function AdminPanel({ user, onUsersChanged }: { user: User; onUsersChanged: () =
                 <th className="py-3 px-2 font-medium">Nome</th>
                 <th className="py-3 px-2 font-medium">E-mail</th>
                 <th className="py-3 px-2 font-medium">Painel</th>
-                <th className="py-3 px-2 font-medium">Pasta Drive (ID)</th>
+                <th className="py-3 px-2 font-medium">Estações vinculadas</th>
                 <th className="py-3 px-2 font-medium text-right">Ações</th>
               </tr>
             </thead>
@@ -1243,9 +1488,11 @@ function AdminPanel({ user, onUsersChanged }: { user: User; onUsersChanged: () =
               )}
               {users.map((u) => {
                 const isEditing = editingUid === u.uid;
+                const userStations = parseFolderList(u.rootFolderId);
+
                 return (
-                  <tr key={u.uid} className="hover:bg-[#7C3AED]/[0.05] transition">
-                    <td className="py-3 px-2 text-white font-medium">
+                  <tr key={u.uid} className="hover:bg-[#7C3AED]/[0.05] transition align-top">
+                    <td className="py-3.5 px-2 text-white font-medium">
                       {isEditing ? (
                         <input
                           aria-label="Nome"
@@ -1264,8 +1511,8 @@ function AdminPanel({ user, onUsersChanged }: { user: User; onUsersChanged: () =
                         </>
                       )}
                     </td>
-                    <td className="py-3 px-2 text-gray-300">{u.email}</td>
-                    <td className="py-3 px-2 text-gray-300">
+                    <td className="py-3.5 px-2 text-gray-300">{u.email}</td>
+                    <td className="py-3.5 px-2 text-gray-300">
                       {isEditing ? (
                         <input
                           aria-label="Rótulo do painel"
@@ -1277,15 +1524,14 @@ function AdminPanel({ user, onUsersChanged }: { user: User; onUsersChanged: () =
                         u.driveLabel || '--'
                       )}
                     </td>
-                    <td className="py-3 px-2 font-mono text-xs text-gray-400">
+                    <td className="py-3.5 px-2">
                       {isEditing ? (
-                        <div className="space-y-1">
-                          <input
-                            aria-label="ID da pasta"
-                            value={editFolder}
-                            onChange={(e) => setEditFolder(e.target.value)}
-                            placeholder="ID da pasta"
-                            className={cellInput}
+                        <div className="space-y-2 min-w-[260px]">
+                          <StationFoldersEditor
+                            stationIds={editStationIds}
+                            onChange={setEditStationIds}
+                            availableFolders={folders}
+                            compact
                           />
                           <input
                             aria-label="Nova senha"
@@ -1295,11 +1541,30 @@ function AdminPanel({ user, onUsersChanged }: { user: User; onUsersChanged: () =
                             className={cellInput}
                           />
                         </div>
+                      ) : userStations.length > 0 ? (
+                        <div className="flex flex-wrap gap-1.5">
+                          {userStations.map((id, idx) => {
+                            const label = folderNameMap.get(id);
+                            return (
+                              <span
+                                key={id}
+                                title={`ID: ${id}`}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#7C3AED]/15 border border-[#7C3AED]/30 text-xs text-[#E9D5FF]"
+                              >
+                                <MapPin className="w-3 h-3 text-[#A78BFA]" />
+                                {label || `Estação ${idx + 1}`}
+                                <span className="font-mono text-[10px] text-gray-400">
+                                  ({id.slice(0, 6)}…)
+                                </span>
+                              </span>
+                            );
+                          })}
+                        </div>
                       ) : (
-                        u.rootFolderId || '--'
+                        <span className="text-xs text-gray-500">--</span>
                       )}
                     </td>
-                    <td className="py-3 px-2 text-right">
+                    <td className="py-3.5 px-2 text-right">
                       <div className="inline-flex items-center gap-1.5">
                         {isEditing ? (
                           <>
@@ -1328,11 +1593,12 @@ function AdminPanel({ user, onUsersChanged }: { user: User; onUsersChanged: () =
                             <button
                               type="button"
                               onClick={() => startEdit(u)}
-                              className={`p-1.5 rounded-lg hover:bg-[#7C3AED]/20 text-gray-400 hover:text-white ${FOCUS}`}
-                              title="Editar"
+                              className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-[#7C3AED]/20 text-xs text-gray-300 hover:text-white ${FOCUS}`}
+                              title="Editar cliente e estações"
                               aria-label={`Editar ${u.name || u.email}`}
                             >
-                              <Pencil className="w-4 h-4" />
+                              <Pencil className="w-3.5 h-3.5" />
+                              Editar
                             </button>
                             {u.uid !== user.uid && (
                               <button
